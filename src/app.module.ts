@@ -1,12 +1,11 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { AppController } from './app.controller';
-import { AppService } from './app.service';
+import { ConditionalModule, ConfigModule } from '@nestjs/config';
+import { ApiModule } from './api/api.module';
 import appConfig from './config/app.config';
-import rpcConfig from './config/rpc.config';
 import redisConfig from './config/redis.config';
-import { RpcModule } from './rpc/rpc.module';
-import { RedisModule } from './redis/redis.module';
+import { parseRoles } from './config/roles';
+import rpcConfig from './config/rpc.config';
+import { MetricsModule } from './metrics/metrics.module';
 
 @Module({
   imports: [
@@ -15,10 +14,10 @@ import { RedisModule } from './redis/redis.module';
       envFilePath: [`.env.${process.env.NODE_ENV ?? 'development'}`, '.env'],
       load: [appConfig, redisConfig, rpcConfig],
     }),
-    RedisModule,
-    RpcModule,
+    MetricsModule,
+    ConditionalModule.registerWhen(ApiModule, (env) =>
+      parseRoles(env.ROLE).includes('api'),
+    ),
   ],
-  controllers: [AppController],
-  providers: [AppService],
 })
 export class AppModule {}

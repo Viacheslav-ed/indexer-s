@@ -4,7 +4,8 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a JSON-RPC proxy with failover across providers from `rpcconfig.json`; `src/redis/` opens a Redis client on request. No indexing runs yet.
+- **Now:** `src/rpc/` is a JSON-RPC proxy with failover across providers from `rpcconfig.json`; `src/redis/` opens a Redis client on request. `ROLE` picks the modules a process runs (`src/config/roles.ts`; only `api` so far), and every process serves `/stats` and `/metrics`. No indexing runs yet.
+- **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;
   - a live tracker of new heads that handles reorganisations;
@@ -28,9 +29,19 @@ Run these after a change and report each result. None of them rewrites files:
 
 `pnpm test:e2e` calls live RPC providers; it runs only on the user's word.
 
+## Local stand
+
+[compose.yaml](compose.yaml) runs Redis 8.6 (with the Bloom module) and PostgreSQL 17 on 127.0.0.1, ports `REDIS_PORT` and `POSTGRES_PORT` of `.env`. The fixed project name `indexer-s` makes every worktree share one stand. Its passwords come from `.env`, which is never printed.
+
+- Start: `docker compose up -d --wait`. Only on the user's word, after the `container-preflight` skill.
+- Stop: `docker compose stop`. `docker compose down -v` also drops the data, so it runs only when the user asks for exactly that.
+
 ## In a worktree
 
-In a worktree under `.claude/worktrees/`, before the first `pnpm` command, when `node_modules/` is missing: `pnpm install --frozen-lockfile`.
+In a worktree under `.claude/worktrees/`:
+
+- before the first `pnpm` command, when `node_modules/` is missing: `pnpm install --frozen-lockfile`;
+- before the stand or the app runs, when `.env` is missing: ask the user for it, since its passwords must match the stand's data.
 
 ## Rules
 

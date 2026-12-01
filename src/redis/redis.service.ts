@@ -3,13 +3,14 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  OnModuleDestroy,
 } from '@nestjs/common';
 import { type ConfigType } from '@nestjs/config';
 import { createClient } from 'redis';
 import redisConfig from '../config/redis.config';
 
 @Injectable()
-export class RedisService {
+export class RedisService implements OnModuleDestroy {
   private readonly logger = new Logger(RedisService.name);
   private client: ReturnType<typeof createClient> | null = null;
 
@@ -17,6 +18,10 @@ export class RedisService {
     @Inject(redisConfig.KEY)
     private readonly redisConfiguration: ConfigType<typeof redisConfig>,
   ) {}
+
+  async onModuleDestroy() {
+    await this.disconnect();
+  }
 
   private get redisUrl(): string {
     return this.redisConfiguration.url;
@@ -75,13 +80,15 @@ export class RedisService {
       };
     }
 
-    if (this.client.isOpen) {
-      await this.client.quit();
-    } else {
-      await this.client.disconnect();
-    }
-
+    const client = this.client;
     this.client = null;
+
+    // Not QUIT: it waits with no time limit for a reply that a silent or
+    // reconnecting server never sends, and after it the socket cannot be
+    // dropped any more, so shutdown would hang.
+    if (client.isOpen) {
+      await client.disconnect();
+    }
 
     return {
       status: 'disconnected',
