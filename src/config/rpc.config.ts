@@ -1,27 +1,52 @@
 import { registerAs } from '@nestjs/config';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkInt, IntBounds, MAX_TIMER_MS, readInt } from './env';
+import {
+  checkInt,
+  IntBounds,
+  InvalidEnvError,
+  MAX_TIMER_MS,
+  readInt,
+} from './env';
+import { PARAM_CHECKS } from '../rpc/rpc-params';
 
 const RPC_CONFIG_FILE = 'rpcconfig.json';
 
 interface RpcConfigFile {
-  mode?: 'single' | 'multi';
-  urls?: string[];
-  allowedMethods?: string[];
+  urls?: unknown;
+  allowedMethods?: unknown;
+  chainId?: unknown;
   timeoutMs?: unknown;
   healthcheckIntervalMs?: unknown;
-  slowThresholdMs?: unknown;
   failureThreshold?: unknown;
   recoveryCooldownMs?: unknown;
+  maxAttempts?: unknown;
+  maxBatchSize?: unknown;
+  maxConcurrency?: unknown;
 }
 
+const KNOWN_KEYS = new Set([
+  'urls',
+  'allowedMethods',
+  'chainId',
+  'timeoutMs',
+  'healthcheckIntervalMs',
+  'failureThreshold',
+  'recoveryCooldownMs',
+  'maxAttempts',
+  'maxBatchSize',
+  'maxConcurrency',
+]);
+
 type NumericKey =
+  | 'chainId'
   | 'timeoutMs'
   | 'healthcheckIntervalMs'
-  | 'slowThresholdMs'
   | 'failureThreshold'
-  | 'recoveryCooldownMs';
+  | 'recoveryCooldownMs'
+  | 'maxAttempts'
+  | 'maxBatchSize'
+  | 'maxConcurrency';
 
 function loadRpcConfigFile(): RpcConfigFile {
   let raw: string;
@@ -34,11 +59,75 @@ function loadRpcConfigFile(): RpcConfigFile {
     throw error;
   }
 
+  let file: RpcConfigFile;
   try {
-    return (JSON.parse(raw) as RpcConfigFile | null) ?? {};
+    file = (JSON.parse(raw) as RpcConfigFile | null) ?? {};
   } catch {
     throw new Error(`${RPC_CONFIG_FILE} is not valid JSON`);
   }
+
+  // A key this file no longer knows, such as an old `mode`, would otherwise
+  // be ignored without a word.
+  const unknown = Object.keys(file).filter((key) => !KNOWN_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new Error(
+      `${RPC_CONFIG_FILE} has unknown keys: ${unknown.join(', ')}`,
+    );
+  }
+  return file;
+}
+
+// fetch refuses a URL with user info, and its error quotes the URL whole.
+function checkUrls(urls: string[]): string[] {
+  urls.forEach((url, index) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return;
+    }
+    if (parsed.username || parsed.password) {
+      throw new InvalidEnvError(
+        `${RPC_CONFIG_FILE} urls #${index}`,
+        'a URL without user:password@ (put the key in the path)',
+      );
+    }
+  });
+  return urls;
+}
+
+function checkAllowedMethods(methods: string[]): string[] {
+  const unchecked = methods.filter((method) => !(method in PARAM_CHECKS));
+  if (unchecked.length > 0) {
+    throw new InvalidEnvError(
+      `${RPC_CONFIG_FILE} allowedMethods`,
+      `methods with a params check only (${Object.keys(PARAM_CHECKS).join(', ')}); not ${unchecked.join(', ')}`,
+    );
+  }
+  return methods;
+}
+
+function readStringList(
+  file: RpcConfigFile,
+  key: 'urls' | 'allowedMethods',
+  fallback: string[],
+): string[] {
+  const value = file[key];
+  if (value === undefined) {
+    return fallback;
+  }
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every((item) => typeof item === 'string')
+  ) {
+    throw new InvalidEnvError(
+      `${RPC_CONFIG_FILE} ${key}`,
+      'a non-empty list of strings',
+    );
+  }
+
+  return value;
 }
 
 // The env variable wins; the file value and the default must pass the same bounds.
@@ -58,56 +147,53 @@ function readSetting(
 }
 
 export default registerAs('rpc', () => {
-  const fileConfig = loadRpcConfigFile();
-  const urls = fileConfig.urls?.length
-    ? fileConfig.urls
-    : ['https://ethereum-rpc.publicnode.com'];
-  const mode =
-    fileConfig.mode?.trim().toLowerCase() ||
-    (urls.length > 1 ? 'multi' : 'single');
-  const allowedMethods = fileConfig.allowedMethods?.length
-    ? fileConfig.allowedMethods
-    : ['eth_blockNumber'];
+  const file = loadRpcConfigFile();
   const timer = { min: 1, max: MAX_TIMER_MS };
 
   return {
-    mode,
-    urls,
-    allowedMethods,
-    timeoutMs: readSetting(
-      fileConfig,
-      'RPC_TIMEOUT_MS',
-      'timeoutMs',
-      5000,
-      timer,
+    urls: checkUrls(
+      readStringList(file, 'urls', ['https://ethereum-rpc.publicnode.com']),
     ),
+    allowedMethods: checkAllowedMethods(
+      readStringList(file, 'allowedMethods', ['eth_blockNumber']),
+    ),
+    chainId: readSetting(file, 'RPC_CHAIN_ID', 'chainId', 1, { min: 1 }),
+    timeoutMs: readSetting(file, 'RPC_TIMEOUT_MS', 'timeoutMs', 5000, timer),
     healthcheckIntervalMs: readSetting(
-      fileConfig,
+      file,
       'RPC_HEALTHCHECK_INTERVAL_MS',
       'healthcheckIntervalMs',
       15000,
       timer,
     ),
-    slowThresholdMs: readSetting(
-      fileConfig,
-      'RPC_SLOW_THRESHOLD_MS',
-      'slowThresholdMs',
-      1200,
-      timer,
-    ),
     failureThreshold: readSetting(
-      fileConfig,
+      file,
       'RPC_FAILURE_THRESHOLD',
       'failureThreshold',
       3,
       { min: 1 },
     ),
     recoveryCooldownMs: readSetting(
-      fileConfig,
+      file,
       'RPC_RECOVERY_COOLDOWN_MS',
       'recoveryCooldownMs',
       30000,
       { min: 0, max: MAX_TIMER_MS },
+    ),
+    maxAttempts: readSetting(file, 'RPC_MAX_ATTEMPTS', 'maxAttempts', 3, {
+      min: 1,
+      max: 10,
+    }),
+    maxBatchSize: readSetting(file, 'RPC_MAX_BATCH_SIZE', 'maxBatchSize', 100, {
+      min: 1,
+      max: 1000,
+    }),
+    maxConcurrency: readSetting(
+      file,
+      'RPC_MAX_CONCURRENCY',
+      'maxConcurrency',
+      16,
+      { min: 1, max: 256 },
     ),
   };
 });
