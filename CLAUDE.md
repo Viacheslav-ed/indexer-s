@@ -4,7 +4,7 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a JSON-RPC proxy with failover across providers from `rpcconfig.json`; `src/redis/` opens a Redis client on request. `ROLE` picks the modules a process runs (`src/config/roles.ts`; only `api` so far), and every process serves `/stats` and `/metrics`. No indexing runs yet.
+- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, and hedged calls; `/rpc/call` proxies the allowed methods. `src/redis/` opens a Redis client on request. `ROLE` picks the modules a process runs (`src/config/roles.ts`; only `api` so far), and every process serves `/stats` and `/metrics`. No indexing runs yet.
 - **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;

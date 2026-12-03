@@ -18,6 +18,6 @@ import { StatsService } from './stats.service';
     },
     StatsService,
   ],
-  exports: [Registry],
+  exports: [Registry, StatsService],
 })
 export class MetricsModule {}

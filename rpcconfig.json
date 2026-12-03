@@ -1,5 +1,5 @@
 {
-  "mode": "multi",
+  "chainId": 1,
   "urls": [
     "https://ethereum-rpc.publicnode.com",
     "https://eth.meowrpc.com",
@@ -21,7 +21,6 @@
   ],
   "timeoutMs": 5000,
   "healthcheckIntervalMs": 15000,
-  "slowThresholdMs": 1200,
   "failureThreshold": 3,
   "recoveryCooldownMs": 30000
 }
