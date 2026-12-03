@@ -1,0 +1,50 @@
+# Local development stand. Every worktree shares it through the fixed project name.
+name: indexer-s
+
+services:
+  redis:
+    image: redis:8.6@sha256:876fabd22bbc477bbf0c8b1341f311ccaf7d948feb8db8e9d2a95c8d62d05e86
+    # The first word must stay redis-server: the image's entrypoint loads the
+    # Bloom module only for that command. The password stays in the config
+    # file, out of the process arguments that ps shows.
+    command: [redis-server, /usr/local/etc/redis/redis.conf]
+    configs:
+      - source: redis-conf
+        target: /usr/local/etc/redis/redis.conf
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    ports:
+      - 127.0.0.1:${REDIS_PORT:-16379}:6379
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-indexer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-indexer}
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-15432}:5432
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+configs:
+  redis-conf:
+    content: |
+      requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      appendonly yes
+
+volumes:
+  redis-data:
+  postgres-data:
