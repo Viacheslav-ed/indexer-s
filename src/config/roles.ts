@@ -1,6 +1,6 @@
 import { InvalidEnvError } from './env';
 
-export const ROLES = ['api'] as const;
+export const ROLES = ['api', 'writer'] as const;
 
 export type Role = (typeof ROLES)[number];
 
@@ -25,4 +25,15 @@ export function parseRoles(value: string | undefined): Role[] {
   }
 
   return [...new Set(names as Role[])];
+}
+
+// For ConditionalModule: its condition runs once per module, and a second
+// throw there escapes as an unhandled rejection. app.config reports an
+// invalid ROLE instead.
+export function hasRole(value: string | undefined, role: Role): boolean {
+  try {
+    return parseRoles(value).includes(role);
+  } catch {
+    return false;
+  }
 }

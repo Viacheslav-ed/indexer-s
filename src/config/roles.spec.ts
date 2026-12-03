@@ -1,5 +1,5 @@
 import { InvalidEnvError } from './env';
-import { parseRoles, ROLES } from './roles';
+import { hasRole, parseRoles, ROLES } from './roles';
 
 describe('parseRoles', () => {
   it.each([undefined, '', 'all', 'ALL', 'api,all'])(
@@ -16,5 +16,17 @@ describe('parseRoles', () => {
   it('refuses an unknown role and names ROLE', () => {
     expect(() => parseRoles('api,indexer')).toThrow(InvalidEnvError);
     expect(() => parseRoles('indexer')).toThrow(/Invalid value of ROLE/);
+  });
+});
+
+describe('hasRole', () => {
+  it('tells whether the roles include one', () => {
+    expect(hasRole('api', 'api')).toBe(true);
+    expect(hasRole('api', 'writer')).toBe(false);
+    expect(hasRole(undefined, 'writer')).toBe(true);
+  });
+
+  it('answers false for an invalid ROLE instead of throwing', () => {
+    expect(hasRole('indexer', 'api')).toBe(false);
   });
 });
