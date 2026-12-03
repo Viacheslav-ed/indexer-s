@@ -4,7 +4,7 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, and hedged calls; `/rpc/call` proxies the allowed methods. `src/redis/` opens a Redis client on request. `ROLE` picks the modules a process runs (`src/config/roles.ts`; only `api` so far), and every process serves `/stats` and `/metrics`. No indexing runs yet.
+- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `writer`), and every process serves `/stats` and `/metrics`. The writer opens Redis (`src/redis/`, with the Bloom filter of seen addresses) and PostgreSQL (`src/database/`) at start, and upserts the records of the `{chain}:s:writes` stream (`src/writer/`). Nothing puts records on that stream yet, so no indexing runs.
 - **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;
@@ -27,7 +27,7 @@ Run these after a change and report each result. None of them rewrites files:
 - `pnpm build`
 - `pnpm exec jest --passWithNoTests`
 
-`pnpm test:e2e` calls live RPC providers; it runs only on the user's word.
+`pnpm test:e2e` calls live RPC providers, and its storage tests need the [local stand](#local-stand) up; it runs only on the user's word.
 
 ## Local stand
 
