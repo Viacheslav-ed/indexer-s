@@ -4,11 +4,11 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, routing of `eth_getBlockReceipts` to the providers that have it, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `live`, `writer`), and every process serves `/stats` and `/metrics`.
-  - `live` (`src/live/`) follows the chain head and handles reorganisations. For each block it puts address records on the `{chain}:s:writes` stream and balance reads on the `{chain}:s:touched` stream.
+- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, routing of `eth_getBlockReceipts` to the providers that have it, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `live`, `enricher`, `writer`), and every process serves `/stats` and `/metrics`.
+  - `live` (`src/live/`) follows the chain head and handles reorganisations. For each block it puts address records on the `{chain}:s:writes` stream and balance reads on the `{chain}:s:touched` stream. It waits once `{chain}:s:touched` holds `LIVE_MAX_QUEUE_ENTRIES` entries.
+  - `enricher` (`src/enricher/`) reads `{chain}:s:touched` in a consumer group. It reads native and token balances and the metadata of each new token through Multicall3, and the kind of each new address through `eth_getCode`. It puts the records on `{chain}:s:writes`, and deletes the entries it has read.
   - `writer` (`src/writer/`) upserts the records of `{chain}:s:writes` into PostgreSQL (`src/database/`).
-  - Redis holds the streams, the live checkpoint, the hashes of the last 128 blocks, and the Bloom filter of seen addresses (`src/redis/`).
-  - Nothing reads `{chain}:s:touched` yet: the enricher is stage 4, and live waits once that stream holds `LIVE_MAX_QUEUE_ENTRIES` entries.
+  - Redis holds the streams, the live checkpoint, the hashes of the last 128 blocks, and the Bloom filters of seen addresses and of tokens with read metadata (`src/redis/`).
 - **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;
