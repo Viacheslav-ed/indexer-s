@@ -34,23 +34,30 @@ type Multi = ReturnType<RedisClient['multi']>;
 
 const toBytes = (address: string) => Buffer.from(address.slice(2), 'hex');
 
-// The balances a block touched, packed for its slot in the window: a count
-// of natives, the natives, then (address, token) pairs.
+// What a block asked the enricher for, packed for its slot in the window: a
+// count of natives, the natives, a count of new addresses, the new
+// addresses, then (address, token) pairs.
 export function packBalances(
   natives: Iterable<string>,
+  fresh: string[],
   tokenBalances: TokenHolder[],
 ): string {
   const list = [...natives];
   const buffer = Buffer.alloc(
-    4 + (list.length + tokenBalances.length * 2) * ADDRESS_BYTES,
+    8 + (list.length + fresh.length + tokenBalances.length * 2) * ADDRESS_BYTES,
   );
-  buffer.writeUInt32BE(list.length, 0);
-  let offset = 4;
+  let offset = 0;
   const put = (address: string) => {
     buffer.write(address.slice(2), offset, 'hex');
     offset += ADDRESS_BYTES;
   };
-  list.forEach(put);
+  const putList = (addresses: string[]) => {
+    buffer.writeUInt32BE(addresses.length, offset);
+    offset += 4;
+    addresses.forEach(put);
+  };
+  putList(list);
+  putList(fresh);
   for (const { address, token } of tokenBalances) {
     put(address);
     put(token);
@@ -60,18 +67,25 @@ export function packBalances(
 
 export function unpackBalances(packed: string): {
   natives: string[];
+  fresh: string[];
   tokenBalances: TokenHolder[];
 } {
   const buffer = Buffer.from(packed, 'base64');
   const read = (offset: number) =>
     `0x${buffer.toString('hex', offset, offset + ADDRESS_BYTES)}`;
-  const count = buffer.length >= 4 ? buffer.readUInt32BE(0) : 0;
-  const natives: string[] = [];
-  let offset = 4;
-  for (let i = 0; i < count && offset + ADDRESS_BYTES <= buffer.length; i++) {
-    natives.push(read(offset));
-    offset += ADDRESS_BYTES;
-  }
+  let offset = 0;
+  const readList = () => {
+    const count = offset + 4 <= buffer.length ? buffer.readUInt32BE(offset) : 0;
+    offset += 4;
+    const addresses: string[] = [];
+    for (let i = 0; i < count && offset + ADDRESS_BYTES <= buffer.length; i++) {
+      addresses.push(read(offset));
+      offset += ADDRESS_BYTES;
+    }
+    return addresses;
+  };
+  const natives = readList();
+  const fresh = readList();
   const tokenBalances: TokenHolder[] = [];
   for (; offset + 2 * ADDRESS_BYTES <= buffer.length; ) {
     tokenBalances.push({
@@ -80,11 +94,12 @@ export function unpackBalances(packed: string): {
     });
     offset += 2 * ADDRESS_BYTES;
   }
-  return { natives, tokenBalances };
+  return { natives, fresh, tokenBalances };
 }
 
 function touchedRecords(
   natives: Iterable<string>,
+  fresh: string[],
   tokenBalances: TokenHolder[],
   block: number,
 ): TouchedRecord[] {
@@ -92,6 +107,7 @@ function touchedRecords(
     ...[...natives].map(
       (address): TouchedRecord => ({ type: 'native', address, block }),
     ),
+    ...fresh.map((address): TouchedRecord => ({ type: 'new', address, block })),
     ...tokenBalances.map(
       ({ address, token }): TouchedRecord => ({
         type: 'token',
@@ -171,16 +187,12 @@ export class LiveStore {
         ...(nonce === null ? {} : { nonce }),
       }),
     );
-    const touched: TouchedRecord[] = [
-      ...touchedRecords(block.natives, block.tokenBalances, block.number),
-      ...newAddresses.map(
-        (address): TouchedRecord => ({
-          type: 'new',
-          address,
-          block: block.number,
-        }),
-      ),
-    ];
+    const touched = touchedRecords(
+      block.natives,
+      newAddresses,
+      block.tokenBalances,
+      block.number,
+    );
     const field = String(block.number);
     const expired = String(block.number - WINDOW);
 
@@ -202,7 +214,7 @@ export class LiveStore {
         .hSet(
           this.balancesKey,
           field,
-          packBalances(block.natives, block.tokenBalances),
+          packBalances(block.natives, newAddresses, block.tokenBalances),
         )
         .hDel(this.hashesKey, expired)
         .hDel(this.balancesKey, expired)
@@ -213,8 +225,11 @@ export class LiveStore {
 
   // Drops the blocks above `ancestor` up to the checkpoint and asks the
   // enricher to read their balances again at `rereadAt`, a block of the new
-  // chain above all of them: the writer never takes an older block. One
-  // stream entry per dropped block keeps each entry the size of a block.
+  // chain above all of them: the writer never takes an older block. Their
+  // new addresses are asked for again too: the seen filter holds them, so
+  // the new chain does not, and a snapshot read on the dropped chain would
+  // stay. One stream entry per dropped block keeps each entry the size of a
+  // block.
   // Returns the number of blocks dropped.
   async rollback(
     ancestor: number,
@@ -235,8 +250,8 @@ export class LiveStore {
         if (!value) {
           continue;
         }
-        const { natives, tokenBalances } = unpackBalances(value);
-        const reread = touchedRecords(natives, tokenBalances, rereadAt);
+        const { natives, fresh, tokenBalances } = unpackBalances(value);
+        const reread = touchedRecords(natives, fresh, tokenBalances, rereadAt);
         if (reread.length > 0) {
           tx.xAdd(this.touchedKey, '*', {
             [RECORDS_FIELD]: JSON.stringify(reread),

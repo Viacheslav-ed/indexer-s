@@ -384,6 +384,11 @@ describe('LiveService', () => {
     const fresh = (r: FakeRedis) =>
       new Set([...reads(r, 'new')].map((read) => read.split('@')[0]));
     expect(fresh(redis)).toEqual(new Set([...fresh(plain), ...onlyDropped]));
+    // The new addresses of the dropped blocks are asked for again at 105, so
+    // no snapshot of the dropped chain stays.
+    for (const address of onlyDropped) {
+      expect(reads(redis, 'new')).toContain(`${address}@105`);
+    }
 
     expect(live.snapshot()).toMatchObject({ reorgs: 1, droppedBlocks: 2 });
   });

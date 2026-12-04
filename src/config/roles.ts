@@ -1,6 +1,6 @@
 import { InvalidEnvError } from './env';
 
-export const ROLES = ['api', 'live', 'writer'] as const;
+export const ROLES = ['api', 'live', 'enricher', 'writer'] as const;
 
 export type Role = (typeof ROLES)[number];
 

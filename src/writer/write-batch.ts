@@ -8,6 +8,8 @@ export interface WrittenRows {
   addresses: number;
   natives: number;
   tokenBalances: number;
+  snapshots: number;
+  tokens: number;
 }
 
 // Every WHERE below skips a row the record would not change, so a batch
@@ -57,12 +59,50 @@ const UPSERT_TOKEN_BALANCES = `
     or (excluded.block = t.block and excluded.balance <> t.balance)
 `;
 
+// Creates the row as UPSERT_NATIVES does. snapshot_block keeps the newest
+// snapshot, so kind is what the newest code says.
+const UPSERT_SNAPSHOTS = `
+  insert into addresses as t
+    (chain_id, address, first_block, last_block, kind, snapshot_block)
+  select $1, v.address, v.block, 0, v.kind, v.block
+  from unnest($2::bytea[], $3::smallint[], $4::bigint[])
+    as v(address, kind, block)
+  on conflict (chain_id, address) do update set
+    kind = excluded.kind,
+    snapshot_block = excluded.snapshot_block
+  where t.snapshot_block is null
+    or excluded.snapshot_block > t.snapshot_block
+    or (excluded.snapshot_block = t.snapshot_block and excluded.kind <> t.kind)
+`;
+
+// A value a later read failed to get keeps the one read before.
+const UPSERT_TOKENS = `
+  insert into tokens as t (chain_id, address, symbol, decimals, listed)
+  select $1, v.address, v.symbol, v.decimals, v.listed
+  from unnest($2::bytea[], $3::text[], $4::smallint[], $5::boolean[])
+    as v(address, symbol, decimals, listed)
+  on conflict (chain_id, address) do update set
+    symbol = coalesce(excluded.symbol, t.symbol),
+    decimals = coalesce(excluded.decimals, t.decimals),
+    listed = excluded.listed
+  where (t.symbol, t.decimals, t.listed) is distinct from
+    (coalesce(excluded.symbol, t.symbol),
+     coalesce(excluded.decimals, t.decimals),
+     excluded.listed)
+`;
+
 export async function writeBatch(
   client: Queryable,
   chainId: number,
   batch: MergedBatch,
 ): Promise<WrittenRows> {
-  const written: WrittenRows = { addresses: 0, natives: 0, tokenBalances: 0 };
+  const written: WrittenRows = {
+    addresses: 0,
+    natives: 0,
+    tokenBalances: 0,
+    snapshots: 0,
+    tokens: 0,
+  };
 
   if (batch.addresses.length > 0) {
     const rows = batch.addresses;
@@ -97,6 +137,29 @@ export async function writeBatch(
       rows.map((row) => row.block),
     ]);
     written.tokenBalances = result.rowCount ?? 0;
+  }
+
+  if (batch.snapshots.length > 0) {
+    const rows = batch.snapshots;
+    const result = await client.query(UPSERT_SNAPSHOTS, [
+      chainId,
+      rows.map((row) => row.address),
+      rows.map((row) => row.kind),
+      rows.map((row) => row.block),
+    ]);
+    written.snapshots = result.rowCount ?? 0;
+  }
+
+  if (batch.tokens.length > 0) {
+    const rows = batch.tokens;
+    const result = await client.query(UPSERT_TOKENS, [
+      chainId,
+      rows.map((row) => row.address),
+      rows.map((row) => row.symbol),
+      rows.map((row) => row.decimals),
+      rows.map((row) => row.listed),
+    ]);
+    written.tokens = result.rowCount ?? 0;
   }
 
   return written;

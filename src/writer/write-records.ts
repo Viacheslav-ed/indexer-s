@@ -1,6 +1,7 @@
-// The records other processes put on the writes stream. Every value is a
-// state at a block: the writer keeps the newest and ignores older ones, so a
-// record written twice or out of order changes nothing.
+// The records other processes put on the writes stream. Every value but a
+// token's metadata is a state at a block: the writer keeps the newest and
+// ignores older ones, so a record written twice or out of order changes
+// nothing.
 export type WriteRecord =
   // The address took part in the block; nonce is the sender's next nonce.
   | { type: 'address'; address: Buffer; block: number; nonce?: number }
@@ -13,7 +14,29 @@ export type WriteRecord =
       token: Buffer;
       balance: string;
       block: number;
+    }
+  // A full balance snapshot of an address was read at the block; kind is
+  // what its code at that block says.
+  | { type: 'snapshot'; address: Buffer; kind: AddressKind; block: number }
+  // A token's metadata; null where the token did not answer, which keeps
+  // the value written before.
+  | {
+      type: 'token';
+      address: Buffer;
+      symbol: string | null;
+      decimals: number | null;
+      listed: boolean;
     };
+
+export const ADDRESS_KINDS = {
+  unknown: 0,
+  eoa: 1,
+  contract: 2,
+  // An EOA whose code is an EIP-7702 delegation.
+  delegated: 3,
+} as const;
+
+export type AddressKind = (typeof ADDRESS_KINDS)[keyof typeof ADDRESS_KINDS];
 
 export interface AddressRow {
   address: Buffer;
@@ -35,16 +58,37 @@ export interface TokenBalanceRow {
   block: number;
 }
 
+export interface SnapshotRow {
+  address: Buffer;
+  kind: AddressKind;
+  block: number;
+}
+
+export interface TokenRow {
+  address: Buffer;
+  symbol: string | null;
+  decimals: number | null;
+  listed: boolean;
+}
+
 // One row per key: PostgreSQL refuses an upsert that touches a row twice.
 export interface MergedBatch {
   addresses: AddressRow[];
   natives: NativeRow[];
   tokenBalances: TokenBalanceRow[];
+  snapshots: SnapshotRow[];
+  tokens: TokenRow[];
 }
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 // uint256 has at most 78 digits, which numeric(78,0) holds.
 const AMOUNT = /^(0|[1-9]\d{0,77})$/;
+// The bounds of a token symbol, which any contract chooses. Control,
+// format (such as bidirectional overrides) and separator characters could
+// forge a log line or reorder the text of a page.
+export const MAX_SYMBOL_CHARS = 32;
+export const UNSAFE_SYMBOL_CHARS = /[\p{C}\p{Zl}\p{Zp}]/u;
+const KINDS = new Set<unknown>(Object.values(ADDRESS_KINDS));
 
 function isBlock(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
@@ -60,6 +104,25 @@ function isAmount(value: unknown): value is string {
   return typeof value === 'string' && AMOUNT.test(value);
 }
 
+function isSymbol(value: unknown): value is string | null {
+  return (
+    value === null ||
+    (typeof value === 'string' &&
+      value.length > 0 &&
+      [...value].length <= MAX_SYMBOL_CHARS &&
+      !UNSAFE_SYMBOL_CHARS.test(value))
+  );
+}
+
+function isDecimals(value: unknown): value is number | null {
+  return (
+    value === null ||
+    (Number.isInteger(value) &&
+      (value as number) >= 0 &&
+      (value as number) <= 255)
+  );
+}
+
 // Returns null for anything that is not a well-formed record.
 export function parseRecord(value: unknown): WriteRecord | null {
   if (typeof value !== 'object' || value === null) {
@@ -67,7 +130,23 @@ export function parseRecord(value: unknown): WriteRecord | null {
   }
   const raw = value as Record<string, unknown>;
   const address = toAddress(raw.address);
-  if (!address || !isBlock(raw.block)) {
+  if (!address) {
+    return null;
+  }
+  if (raw.type === 'token') {
+    return isSymbol(raw.symbol) &&
+      isDecimals(raw.decimals) &&
+      typeof raw.listed === 'boolean'
+      ? {
+          type: 'token',
+          address,
+          symbol: raw.symbol,
+          decimals: raw.decimals,
+          listed: raw.listed,
+        }
+      : null;
+  }
+  if (!isBlock(raw.block)) {
     return null;
   }
 
@@ -98,6 +177,15 @@ export function parseRecord(value: unknown): WriteRecord | null {
           }
         : null;
     }
+    case 'snapshot':
+      return KINDS.has(raw.kind)
+        ? {
+            type: 'snapshot',
+            address,
+            kind: raw.kind as AddressKind,
+            block: raw.block,
+          }
+        : null;
     default:
       return null;
   }
@@ -107,6 +195,8 @@ export function mergeRecords(records: WriteRecord[]): MergedBatch {
   const addresses = new Map<string, AddressRow>();
   const natives = new Map<string, NativeRow>();
   const tokenBalances = new Map<string, TokenBalanceRow>();
+  const snapshots = new Map<string, SnapshotRow>();
+  const tokens = new Map<string, TokenRow>();
 
   for (const record of records) {
     const key = record.address.toString('hex');
@@ -155,6 +245,29 @@ export function mergeRecords(records: WriteRecord[]): MergedBatch {
         }
         break;
       }
+      case 'snapshot': {
+        const row = snapshots.get(key);
+        if (!row || record.block >= row.block) {
+          snapshots.set(key, {
+            address: record.address,
+            kind: record.kind,
+            block: record.block,
+          });
+        }
+        break;
+      }
+      case 'token': {
+        // Metadata has no block: the later record wins, except where it
+        // failed to read a value.
+        const row = tokens.get(key);
+        tokens.set(key, {
+          address: record.address,
+          symbol: record.symbol ?? row?.symbol ?? null,
+          decimals: record.decimals ?? row?.decimals ?? null,
+          listed: record.listed,
+        });
+        break;
+      }
     }
   }
 
@@ -168,5 +281,7 @@ export function mergeRecords(records: WriteRecord[]): MergedBatch {
     tokenBalances: [...tokenBalances.values()].sort(
       (a, b) => byAddress(a, b) || Buffer.compare(a.token, b.token),
     ),
+    snapshots: [...snapshots.values()].sort(byAddress),
+    tokens: [...tokens.values()].sort(byAddress),
   };
 }

@@ -34,6 +34,33 @@ describe('parseRecord', () => {
         block: 5,
       }),
     ).toMatchObject({ token: Buffer.alloc(20, 0xcc), balance: '0' });
+    expect(record({ type: 'snapshot', address: A, kind: 3, block: 5 })).toEqual(
+      { type: 'snapshot', address: Buffer.alloc(20, 0xaa), kind: 3, block: 5 },
+    );
+    expect(
+      record({
+        type: 'token',
+        address: T,
+        symbol: 'USDT',
+        decimals: 6,
+        listed: true,
+      }),
+    ).toEqual({
+      type: 'token',
+      address: Buffer.alloc(20, 0xcc),
+      symbol: 'USDT',
+      decimals: 6,
+      listed: true,
+    });
+    expect(
+      record({
+        type: 'token',
+        address: T,
+        symbol: null,
+        decimals: null,
+        listed: false,
+      }),
+    ).toMatchObject({ symbol: null, decimals: null });
   });
 
   it.each([
@@ -51,6 +78,34 @@ describe('parseRecord', () => {
     { type: 'native', address: A, block: 1, balance: '01' },
     { type: 'native', address: A, block: 1, balance: '1'.repeat(79) },
     { type: 'token_balance', address: A, block: 1, balance: '1' },
+    { type: 'snapshot', address: A, block: 1 },
+    { type: 'snapshot', address: A, block: 1, kind: 4 },
+    { type: 'snapshot', address: A, kind: 1 },
+    { type: 'token', address: A, symbol: 'X', decimals: 6 },
+    { type: 'token', address: A, symbol: '', decimals: 6, listed: false },
+    {
+      type: 'token',
+      address: A,
+      symbol: 'A\u0000',
+      decimals: 6,
+      listed: false,
+    },
+    {
+      type: 'token',
+      address: A,
+      symbol: 'X'.repeat(33),
+      decimals: 6,
+      listed: false,
+    },
+    ...['USD\u202eT', 'A\u2028B', 'A\u200bB'].map((symbol) => ({
+      type: 'token',
+      address: A,
+      symbol,
+      decimals: 6,
+      listed: false,
+    })),
+    { type: 'token', address: A, symbol: 'X', decimals: 256, listed: false },
+    { type: 'token', address: A, symbol: 'X', decimals: 1.5, listed: false },
   ])('refuses %p', (value) => {
     expect(parseRecord(value)).toBeNull();
   });
@@ -147,6 +202,41 @@ describe('mergeRecords order', () => {
     expect(merged.addresses.map((row) => row.address[0])).toEqual([0xaa, 0xbb]);
     expect(merged.tokenBalances.map((row) => row.address[0])).toEqual([
       0xaa, 0xbb,
+    ]);
+  });
+});
+
+describe('mergeRecords of snapshots and tokens', () => {
+  it('keeps the newest snapshot, and the latest metadata over a failed read', () => {
+    const merged = mergeRecords([
+      record({ type: 'snapshot', address: A, kind: 3, block: 9 }),
+      record({ type: 'snapshot', address: A, kind: 1, block: 4 }),
+      record({
+        type: 'token',
+        address: T,
+        symbol: 'OLD',
+        decimals: 6,
+        listed: false,
+      }),
+      record({
+        type: 'token',
+        address: T,
+        symbol: 'NEW',
+        decimals: null,
+        listed: true,
+      }),
+    ]);
+
+    expect(merged.snapshots).toEqual([
+      { address: Buffer.alloc(20, 0xaa), kind: 3, block: 9 },
+    ]);
+    expect(merged.tokens).toEqual([
+      {
+        address: Buffer.alloc(20, 0xcc),
+        symbol: 'NEW',
+        decimals: 6,
+        listed: true,
+      },
     ]);
   });
 });

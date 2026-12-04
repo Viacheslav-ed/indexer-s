@@ -44,6 +44,7 @@ describe('storage on the local stand', () => {
       await client.query('delete from token_balances where chain_id = $1', [
         CHAIN,
       ]);
+      await client.query('delete from tokens where chain_id = $1', [CHAIN]);
     });
     await redis.client.del([
       chainKey(CHAIN, 'seen'),
@@ -99,6 +100,8 @@ describe('storage on the local stand', () => {
     { type: 'address', address: A, block: 10, nonce: 3 },
     { type: 'native', address: A, balance: '500', block: 10 },
     { type: 'token_balance', address: A, token: T, balance: '7', block: 10 },
+    { type: 'snapshot', address: A, kind: 1, block: 10 },
+    { type: 'token', address: T, symbol: 'TKN', decimals: 6, listed: true },
   ];
 
   it('changes nothing when the same batch is written again', async () => {
@@ -109,6 +112,8 @@ describe('storage on the local stand', () => {
       addresses: 0,
       natives: 0,
       tokenBalances: 0,
+      snapshots: 0,
+      tokens: 0,
     });
     expect(await state()).toEqual(before);
   });
@@ -170,6 +175,54 @@ describe('storage on the local stand', () => {
         native_block: '20',
       },
     ]);
+  });
+
+  it('keeps the kind of the newest snapshot and the token metadata read', async () => {
+    await write(batch);
+    await write([
+      { type: 'snapshot', address: A, kind: 3, block: 12 },
+      { type: 'snapshot', address: A, kind: 2, block: 11 },
+      { type: 'snapshot', address: B, kind: 2, block: 12 },
+      { type: 'token', address: T, symbol: null, decimals: 6, listed: true },
+    ]);
+
+    const rows = await database.transaction(async (client) => ({
+      addresses: (
+        await client.query(
+          `select encode(address, 'hex') as address, kind, snapshot_block,
+                  first_block, last_block
+           from addresses where chain_id = $1 order by address`,
+          [CHAIN],
+        )
+      ).rows,
+      tokens: (
+        await client.query(
+          `select symbol, decimals, listed from tokens where chain_id = $1`,
+          [CHAIN],
+        )
+      ).rows,
+    }));
+    expect(rows).toEqual({
+      addresses: [
+        {
+          address: 'a1'.repeat(20),
+          kind: 3,
+          snapshot_block: '12',
+          first_block: '10',
+          last_block: '10',
+        },
+        // A snapshot is no activity, as a native balance is not.
+        {
+          address: 'b2'.repeat(20),
+          kind: 2,
+          snapshot_block: '12',
+          first_block: '12',
+          last_block: '0',
+        },
+      ],
+      // The failed symbol read keeps the symbol read before.
+      tokens: [{ symbol: 'TKN', decimals: 6, listed: true }],
+    });
   });
 
   it('keeps a uint256 balance whole', async () => {
