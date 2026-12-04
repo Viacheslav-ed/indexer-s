@@ -9,8 +9,9 @@ export const TOUCHED_STREAM = 's:touched';
 // Blocks kept for finding the common ancestor in a reorganisation.
 export const WINDOW = 128;
 const CHECKPOINT = 'live';
-// The first block live processed: the backfill of stage 5 ends below it.
-const START = 'live:start';
+export const CHECKPOINTS_KEY = 'ckpt';
+// The first block live processed: the backfill ends below it.
+export const LIVE_START = 'live:start';
 
 // What the enricher reads on the touched stream, as JSON arrays:
 // - native: the native balance of the address at the block;
@@ -148,7 +149,7 @@ export class LiveStore {
     this.touchedKey = chainKey(chainId, TOUCHED_STREAM);
     this.hashesKey = chainKey(chainId, 'head:hashes');
     this.balancesKey = chainKey(chainId, 'head:touched');
-    this.checkpointKey = chainKey(chainId, 'ckpt');
+    this.checkpointKey = chainKey(chainId, CHECKPOINTS_KEY);
   }
 
   // The last block processed, or null before the first.
@@ -219,7 +220,7 @@ export class LiveStore {
         .hDel(this.hashesKey, expired)
         .hDel(this.balancesKey, expired)
         .hSet(this.checkpointKey, CHECKPOINT, field)
-        .hSetNX(this.checkpointKey, START, field);
+        .hSetNX(this.checkpointKey, LIVE_START, field);
     });
   }
 

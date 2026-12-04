@@ -108,6 +108,7 @@ export class FakeState {
   readonly rpc = {
     batch: (calls: RpcCall[]) => this.batch(calls),
     knownHead: () => this.head,
+    freshHead: () => Promise.resolve(this.head),
   } as unknown as RpcService;
 
   head: number | null = null;

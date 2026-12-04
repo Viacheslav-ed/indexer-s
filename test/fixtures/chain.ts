@@ -54,6 +54,8 @@ export interface BlockSpec {
 export interface RpcBlock {
   hash: string;
   block: Record<string, unknown>;
+  // The block as eth_getBlockByNumber sends it with transaction hashes only.
+  header: Record<string, unknown>;
   receipts: Record<string, unknown>[];
 }
 
@@ -63,31 +65,35 @@ export function rpcBlock(spec: BlockSpec): RpcBlock {
   const blockHash = hash(`block:${spec.number}:${spec.fork}`);
   const txs = spec.txs ?? [];
   const txHashes = txs.map((tx) => hash(`tx:${tx.from}:${tx.nonce}`));
+  const block = {
+    number: hex(spec.number),
+    hash: blockHash,
+    parentHash: spec.parentHash,
+    timestamp: hex(1_700_000_000 + spec.number * 12),
+    miner: spec.miner,
+    transactions: txs.map((tx, i) => ({
+      hash: txHashes[i],
+      from: tx.from,
+      to: tx.to,
+      nonce: hex(tx.nonce),
+      value: '0x0',
+    })),
+    withdrawals: (spec.withdrawals ?? []).map((address, i) => ({
+      index: hex(i),
+      address,
+      amount: '0x1',
+    })),
+  };
   return {
     hash: blockHash,
-    block: {
-      number: hex(spec.number),
-      hash: blockHash,
-      parentHash: spec.parentHash,
-      timestamp: hex(1_700_000_000 + spec.number * 12),
-      miner: spec.miner,
-      transactions: txs.map((tx, i) => ({
-        hash: txHashes[i],
-        from: tx.from,
-        to: tx.to,
-        nonce: hex(tx.nonce),
-        value: '0x0',
-      })),
-      withdrawals: (spec.withdrawals ?? []).map((address, i) => ({
-        index: hex(i),
-        address,
-        amount: '0x1',
-      })),
-    },
+    block,
+    header: { ...block, transactions: txHashes },
     receipts: txs.map((tx, i) => ({
       transactionHash: txHashes[i],
       blockHash,
       blockNumber: hex(spec.number),
+      from: tx.from,
+      to: tx.to,
       contractAddress: tx.created ?? null,
       status: '0x1',
       logs: (tx.logs ?? []).map((log) => ({

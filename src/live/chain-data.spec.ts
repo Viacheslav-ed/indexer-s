@@ -1,7 +1,9 @@
 import { addr, rpcBlock } from '../../test/fixtures/chain';
 import {
+  blockFromReceipts,
   ChainDataError,
   parseBlock,
+  parseHeader,
   parseReceipts,
   receiptsMatch,
 } from './chain-data';
@@ -126,5 +128,55 @@ describe('parseReceipts and receiptsMatch', () => {
     receipts[0].logs = [{ address: addr('token'), topics: ['0x01'] }];
 
     expect(() => parseReceipts(receipts)).toThrow(/log 0 topic is malformed/);
+  });
+});
+
+describe('parseHeader and blockFromReceipts', () => {
+  it('builds the block of a header from its receipts', () => {
+    const { block, header, receipts } = sample();
+    const parsed = parseHeader(header);
+
+    expect(parsed.transactionHashes).toHaveLength(2);
+    expect(blockFromReceipts(parsed, parseReceipts(receipts))).toEqual({
+      ...parseBlock(block),
+      transactions: parseBlock(block).transactions.map((tx) => ({
+        ...tx,
+        nonce: null,
+      })),
+    });
+  });
+
+  it('tells receipts of another fork or with one missing apart', () => {
+    const { header, receipts } = sample();
+    const other = rpcBlock({
+      number: 7,
+      fork: 'b',
+      parentHash: PARENT,
+      miner: addr('miner'),
+      txs: [
+        { from: addr('alice'), to: addr('bob'), nonce: 4 },
+        { from: addr('bob'), to: null, nonce: 0 },
+      ],
+    });
+
+    expect(
+      blockFromReceipts(parseHeader(header), parseReceipts(other.receipts)),
+    ).toBeNull();
+    expect(
+      blockFromReceipts(parseHeader(header), parseReceipts(receipts.slice(1))),
+    ).toBeNull();
+  });
+
+  it('refuses a header whose transactions are not hashes', () => {
+    const { block } = sample();
+
+    expect(() => parseHeader(block)).toThrow(/transaction 0 hash/);
+  });
+
+  it('refuses a receipt without a sender', () => {
+    const { receipts } = sample();
+    delete receipts[0].from;
+
+    expect(() => parseReceipts(receipts)).toThrow(/receipt 0 from/);
   });
 });
