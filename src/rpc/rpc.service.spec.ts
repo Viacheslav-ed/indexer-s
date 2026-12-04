@@ -753,6 +753,20 @@ describe('RpcService', () => {
       await expect(service.call('eth_getBalance', ['x'])).resolves.toBe('0x5');
     });
 
+    it('keeps a provider without the block yet healthy', async () => {
+      const service = await firstAnswerFails(
+        rpcError(-32000, 'header not found'),
+      );
+
+      await service.call('eth_getBalance', ['x']);
+
+      expect(provider(service, '0:a.example')).toMatchObject({
+        available: true,
+        consecutiveFailures: 0,
+      });
+      expect(provider(service, '0:a.example').lastError).toContain('behind');
+    });
+
     it('keeps a provider without a method healthy', async () => {
       const service = await firstAnswerFails(
         rpcError(-32601, 'the method does not exist'),

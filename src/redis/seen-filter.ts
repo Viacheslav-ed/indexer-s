@@ -4,26 +4,19 @@ import rpcConfig from '../config/rpc.config';
 import { chainKey } from './redis.keys';
 import { RedisService } from './redis.service';
 
-// Sized for the local stand; Redis adds a larger layer when it fills up.
-const INITIAL_CAPACITY = 10_000_000;
-const ERROR_RATE = 0.01;
-
-// The addresses the indexer has met, as a Bloom filter: about 1.2 bytes an
-// address instead of a key each. A new address is sometimes reported as seen,
-// never the other way round, so "seen" may only skip extra work such as a
-// first balance snapshot, never the address record itself.
-@Injectable()
-export class SeenFilter {
-  private readonly key: string;
-
+// A Redis Bloom filter of 20-byte addresses: about 1.2 bytes an address at
+// 1 % errors instead of a key each. A new address is sometimes reported as
+// held, never the other way round, so "held" may only skip extra work.
+export class BloomFilter {
   constructor(
     private readonly redis: RedisService,
-    @Inject(rpcConfig.KEY) rpc: ConfigType<typeof rpcConfig>,
-  ) {
-    this.key = chainKey(rpc.chainId, 'seen');
-  }
+    private readonly key: string,
+    // Sized for the local stand; Redis adds a larger layer when it fills up.
+    private readonly capacity: number,
+    private readonly errorRate: number,
+  ) {}
 
-  // Adds the 20-byte addresses and tells, for each, whether it was new.
+  // Adds the addresses and tells, for each, whether it was new.
   async add(addresses: Buffer[]): Promise<boolean[]> {
     if (addresses.length === 0) {
       return [];
@@ -34,7 +27,7 @@ export class SeenFilter {
     return reply.map((added) => added === 1);
   }
 
-  // Tells, for each 20-byte address, whether the filter holds it.
+  // Tells, for each address, whether the filter holds it.
   async has(addresses: Buffer[]): Promise<boolean[]> {
     if (addresses.length === 0) {
       return [];
@@ -54,11 +47,23 @@ export class SeenFilter {
       'BF.INSERT',
       this.key,
       'CAPACITY',
-      String(INITIAL_CAPACITY),
+      String(this.capacity),
       'ERROR',
-      String(ERROR_RATE),
+      String(this.errorRate),
       'ITEMS',
       ...addresses,
     ];
+  }
+}
+
+// The addresses the indexer has met. "Seen" may skip a first balance
+// snapshot, never the address record itself.
+@Injectable()
+export class SeenFilter extends BloomFilter {
+  constructor(
+    redis: RedisService,
+    @Inject(rpcConfig.KEY) rpc: ConfigType<typeof rpcConfig>,
+  ) {
+    super(redis, chainKey(rpc.chainId, 'seen'), 10_000_000, 0.01);
   }
 }

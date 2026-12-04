@@ -75,8 +75,9 @@ const TOO_MUCH_TEXT =
   /more than \d+ results|too many results|response size|block range (is )?too (large|wide)|exceeds? .*block range|range (is )?too (large|wide)/i;
 // Checked before the "too much" texts: "block range extends beyond current
 // head block" is a lagging node, which another provider may answer.
-const NODE_STATE_TEXT =
-  /header not found|missing trie node|unknown ancestor|beyond (the )?current head|extends beyond/i;
+const BEHIND_TEXT =
+  /header not found|beyond (the )?current head|extends beyond/i;
+const NODE_STATE_TEXT = /missing trie node|unknown ancestor/i;
 
 export function classifyJsonRpcError(
   error: unknown,
@@ -97,6 +98,9 @@ export function classifyJsonRpcError(
   };
   const text = `RPC ${code}: ${message}`;
 
+  if (BEHIND_TEXT.test(message)) {
+    return new RpcProviderError('behind', text);
+  }
   if (NODE_STATE_TEXT.test(message)) {
     return new RpcProviderError('node_error', text);
   }
