@@ -31,6 +31,15 @@ describe('SeenFilter', () => {
 
   it('sends nothing for no addresses', async () => {
     await expect(filter.add([])).resolves.toEqual([]);
+    await expect(filter.has([])).resolves.toEqual([]);
     expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('tells which addresses it holds without adding them', async () => {
+    const a = Buffer.alloc(20, 1);
+    sendCommand.mockResolvedValue([0]);
+
+    await expect(filter.has([a])).resolves.toEqual([false]);
+    expect(sendCommand).toHaveBeenCalledWith(['BF.MEXISTS', '{1}:seen', a]);
   });
 });

@@ -21,6 +21,9 @@ import { RPC_TRANSPORT, type RpcTransport } from './rpc.transport';
 export interface RpcCall {
   method: string;
   params: unknown[];
+  // A null result is taken as a node that lacks the data yet, such as a
+  // block it has not imported, and the call goes to another provider.
+  required?: boolean;
 }
 
 export type RpcResult<T> =
@@ -84,6 +87,21 @@ function readSingle(body: unknown): unknown {
     throw new RpcProviderError('invalid_response', 'no result field');
   }
   return body.result;
+}
+
+function readResult(body: unknown, call: RpcCall): unknown {
+  const value = readSingle(body);
+  if (call.required && value === null) {
+    throw new RpcProviderError('behind', `${call.method}: no data yet`);
+  }
+  return value;
+}
+
+// A provider takes a method only when its probe found the method there.
+function serves(provider: RpcProvider, method: string | undefined): boolean {
+  return (
+    method !== 'eth_getBlockReceipts' || provider.capabilities.blockReceipts
+  );
 }
 
 const QUANTITY = /^0x(0|[1-9a-f][0-9a-f]*)$/i;
@@ -265,7 +283,7 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
     const attempts: string[] = [];
 
     while (tried.size < this.config.maxAttempts) {
-      const provider = await this.acquire(tried);
+      const provider = await this.acquire(tried, method);
       if (!provider) {
         break;
       }
@@ -335,7 +353,7 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
 
-      const provider = await this.acquire(first.tried);
+      const provider = await this.acquire(first.tried, first.call.method);
       if (provider && fatal !== undefined) {
         this.release(provider);
         continue;
@@ -356,7 +374,8 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
         const item = pending[i];
         if (
           item.tried.has(provider) ||
-          item.tried.size >= this.config.maxAttempts
+          item.tried.size >= this.config.maxAttempts ||
+          !serves(provider, item.call.method)
         ) {
           i += 1;
           continue;
@@ -404,11 +423,11 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
     params: unknown[] = [],
   ): Promise<T> {
     await this.ready;
-    const first = await this.acquire(new Set());
+    const first = await this.acquire(new Set(), method);
     if (!first) {
       throw this.unavailable(method, []);
     }
-    const second = this.pick(new Set([first]));
+    const second = this.pick(new Set([first]), method);
     if (second) {
       second.inFlight += 1;
     }
@@ -493,7 +512,7 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
             provider,
             label,
             requests[0],
-            (body) => ({ value: readSingle(body) }),
+            (body) => ({ value: readResult(body, item.call) }),
           );
           results[item.index] = { ok: true, result: value as T };
         } catch (error) {
@@ -525,7 +544,7 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
           try {
             results[item.index] = {
               ok: true,
-              result: readSingle(response) as T,
+              result: readResult(response, item.call) as T,
             };
           } catch (error) {
             if (error instanceof RpcRequestError) {
@@ -665,13 +684,17 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  private pick(exclude: ReadonlySet<RpcProvider>): RpcProvider | null {
+  private pick(
+    exclude: ReadonlySet<RpcProvider>,
+    method?: string,
+  ): RpcProvider | null {
     const now = Date.now();
     let best: RpcProvider | null = null;
     for (const provider of this.providers) {
       if (
         !provider.isAvailable(now) ||
         exclude.has(provider) ||
+        !serves(provider, method) ||
         !provider.hasFreeSlot()
       ) {
         continue;
@@ -683,21 +706,25 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
     return best;
   }
 
-  // Waits for a free slot on an available provider outside `exclude`;
-  // null when no such provider is available at all. A wait ends because a
-  // busy provider releases a slot, and each release is bounded by timeoutMs.
+  // Waits for a free slot on an available provider outside `exclude` that
+  // serves the method; null when no such provider is available at all. A
+  // wait ends because a busy provider releases a slot, and each release is
+  // bounded by timeoutMs.
   private async acquire(
     exclude: ReadonlySet<RpcProvider>,
+    method?: string,
   ): Promise<RpcProvider | null> {
     for (;;) {
       const now = Date.now();
       if (
         this.shutdown.signal.aborted ||
-        !this.providers.some((p) => p.isAvailable(now) && !exclude.has(p))
+        !this.providers.some(
+          (p) => p.isAvailable(now) && !exclude.has(p) && serves(p, method),
+        )
       ) {
         return null;
       }
-      const provider = this.pick(exclude);
+      const provider = this.pick(exclude, method);
       if (provider) {
         provider.inFlight += 1;
         return provider;

@@ -24,6 +24,7 @@ describe('hasRole', () => {
     expect(hasRole('api', 'api')).toBe(true);
     expect(hasRole('api', 'writer')).toBe(false);
     expect(hasRole(undefined, 'writer')).toBe(true);
+    expect(hasRole('live', 'live')).toBe(true);
   });
 
   it('answers false for an invalid ROLE instead of throwing', () => {

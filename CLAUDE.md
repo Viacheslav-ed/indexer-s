@@ -4,7 +4,11 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `writer`), and every process serves `/stats` and `/metrics`. The writer opens Redis (`src/redis/`, with the Bloom filter of seen addresses) and PostgreSQL (`src/database/`) at start, and upserts the records of the `{chain}:s:writes` stream (`src/writer/`). Nothing puts records on that stream yet, so no indexing runs.
+- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, routing of `eth_getBlockReceipts` to the providers that have it, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `live`, `writer`), and every process serves `/stats` and `/metrics`.
+  - `live` (`src/live/`) follows the chain head and handles reorganisations. For each block it puts address records on the `{chain}:s:writes` stream and balance reads on the `{chain}:s:touched` stream.
+  - `writer` (`src/writer/`) upserts the records of `{chain}:s:writes` into PostgreSQL (`src/database/`).
+  - Redis holds the streams, the live checkpoint, the hashes of the last 128 blocks, and the Bloom filter of seen addresses (`src/redis/`).
+  - Nothing reads `{chain}:s:touched` yet: the enricher is stage 4, and live waits once that stream holds `LIVE_MAX_QUEUE_ENTRIES` entries.
 - **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;
