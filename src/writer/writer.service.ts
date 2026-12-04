@@ -335,8 +335,12 @@ export class WriterService implements OnApplicationBootstrap, OnModuleDestroy {
     this.commitDuration.observe(commitMs / 1000);
     this.batchSize.observe(records);
     this.recordsTotal.inc(records);
-    this.rowsTotal.inc({ table: 'addresses' }, rows.addresses + rows.natives);
+    this.rowsTotal.inc(
+      { table: 'addresses' },
+      rows.addresses + rows.natives + rows.snapshots,
+    );
     this.rowsTotal.inc({ table: 'token_balances' }, rows.tokenBalances);
+    this.rowsTotal.inc({ table: 'tokens' }, rows.tokens);
     this.totals.batches += 1;
     this.totals.records += records;
     this.lastBatch = {

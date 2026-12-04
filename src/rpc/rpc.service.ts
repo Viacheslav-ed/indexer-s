@@ -882,7 +882,9 @@ export class RpcService implements OnModuleInit, OnModuleDestroy {
         const classified = classifyJsonRpcError(error);
         return (
           classified instanceof RpcProviderError &&
-          (classified.kind === 'rate_limit' || classified.kind === 'node_error')
+          (classified.kind === 'rate_limit' ||
+            classified.kind === 'node_error' ||
+            classified.kind === 'behind')
         );
       });
       return busy ? { answered: false } : { answered: true, body: answer };
