@@ -42,13 +42,16 @@ function respond(request: Request, options: NodeOptions) {
     debug_traceBlockByNumber: rpcError(-32601, 'method not found'),
   };
   // The chain id stays the node's own, so a test answer cannot fail the probe.
+  // An answer of undefined keeps the default; null is a result of its own.
+  const answered = options.answer?.(request);
   const value =
     request.method === 'eth_chainId'
       ? base.eth_chainId
-      : (options.answer?.(request) ??
-        (request.method in base
+      : answered !== undefined
+        ? answered
+        : request.method in base
           ? base[request.method]
-          : `${request.method}-ok`));
+          : `${request.method}-ok`;
   if (typeof value === 'object' && value !== null && RPC_ERROR in value) {
     return { jsonrpc: '2.0', id: request.id, error: value[RPC_ERROR] };
   }
@@ -133,6 +136,7 @@ const C = 'https://c.example';
 function config(urls: string[], overrides: object = {}) {
   return {
     urls,
+    wsUrl: null,
     allowedMethods: ['eth_blockNumber'],
     chainId: 1,
     timeoutMs: 1000,
@@ -509,6 +513,91 @@ describe('RpcService', () => {
         ]),
       ).rejects.toBeInstanceOf(TypeError);
       expect(provider(service, '0:a.example').inFlight).toBe(0);
+    });
+
+    it('sends eth_getBlockReceipts only to a provider that has it', async () => {
+      const { service, sent } = await start({
+        [A]: {
+          delayMs: 1,
+          answer: (r) =>
+            r.method === 'eth_getBlockReceipts'
+              ? rpcError(-32601, 'method not found')
+              : undefined,
+        },
+        [B]: { delayMs: 30 },
+      });
+
+      const results = await service.batch([
+        { method: 'eth_getBlockByNumber', params: ['0x1', true] },
+        { method: 'eth_getBlockReceipts', params: ['0x1'] },
+      ]);
+
+      expect(results.every((r) => r.ok)).toBe(true);
+      const receiptsSentTo = sent
+        .filter((s) =>
+          (Array.isArray(s.body) ? s.body : [s.body]).some(
+            (r) => (r as Request).method === 'eth_getBlockReceipts',
+          ),
+        )
+        .map((s) => s.url);
+      expect(receiptsSentTo).toEqual([B]);
+    });
+
+    it('fails a receipts call at once when no provider has the method', async () => {
+      const { service, sent } = await start({
+        [A]: {
+          answer: (r) =>
+            r.method === 'eth_getBlockReceipts'
+              ? rpcError(-32601, 'method not found')
+              : undefined,
+        },
+      });
+
+      const [result] = await service.batch([
+        { method: 'eth_getBlockReceipts', params: ['0x1'] },
+      ]);
+
+      expect(result).toMatchObject({
+        ok: false,
+        error: { name: 'RpcUnavailableError' },
+      });
+      expect(sent).toHaveLength(0);
+    });
+
+    it('sends a required call that found nothing to another provider, without a failure', async () => {
+      const { service } = await start({
+        [A]: {
+          delayMs: 1,
+          answer: (r) =>
+            r.method === 'eth_getBlockByNumber' ? null : undefined,
+        },
+        [B]: { delayMs: 30 },
+      });
+
+      // As many as the failure threshold: a lagging node is no failing one.
+      for (let i = 0; i < 3; i++) {
+        const required = await service.batch([
+          {
+            method: 'eth_getBlockByNumber',
+            params: ['0x5', true],
+            required: true,
+          },
+        ]);
+        expect(required[0]).toEqual({
+          ok: true,
+          result: 'eth_getBlockByNumber-ok',
+        });
+      }
+      expect(provider(service, '0:a.example')).toMatchObject({
+        lastError: expect.stringContaining('behind') as unknown,
+        consecutiveFailures: 0,
+        available: true,
+      });
+
+      const optional = await service.batch([
+        { method: 'eth_getBlockByNumber', params: ['0x5', true] },
+      ]);
+      expect(optional[0]).toEqual({ ok: true, result: null });
     });
 
     it('sends a whole chunk to another provider when the first fails', async () => {

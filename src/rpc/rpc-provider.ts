@@ -111,7 +111,7 @@ export class RpcProvider {
   ): boolean {
     this.lastError = `${error.kind}: ${error.message}`;
 
-    if (error.kind === 'unsupported') {
+    if (error.kind === 'unsupported' || error.kind === 'behind') {
       return false;
     }
 

@@ -127,6 +127,26 @@ describe('rpc config', () => {
     expect(() => rpcConfig()).not.toThrow(/secret/);
   });
 
+  it('reads an optional WebSocket URL', () => {
+    useFile(missingFile());
+    expect(rpcConfig().wsUrl).toBeNull();
+
+    useFile(JSON.stringify({ wsUrl: 'wss://a.example/key' }));
+    expect(rpcConfig().wsUrl).toBe('wss://a.example/key');
+  });
+
+  it.each(['https://a.example', 'not a url', 7, 'wss://u:secret@a.example'])(
+    'stops on a WebSocket URL of %p without echoing it',
+    (wsUrl) => {
+      useFile(JSON.stringify({ wsUrl }));
+
+      expect(() => rpcConfig()).toThrow(
+        /Invalid value of rpcconfig.json wsUrl/,
+      );
+      expect(() => rpcConfig()).not.toThrow(/secret/);
+    },
+  );
+
   it('stops on an allowed method that has no params check', () => {
     useFile(
       JSON.stringify({ allowedMethods: ['eth_blockNumber', 'eth_call'] }),

@@ -14,6 +14,7 @@ const RPC_CONFIG_FILE = 'rpcconfig.json';
 
 interface RpcConfigFile {
   urls?: unknown;
+  wsUrl?: unknown;
   allowedMethods?: unknown;
   chainId?: unknown;
   timeoutMs?: unknown;
@@ -27,6 +28,7 @@ interface RpcConfigFile {
 
 const KNOWN_KEYS = new Set([
   'urls',
+  'wsUrl',
   'allowedMethods',
   'chainId',
   'timeoutMs',
@@ -96,6 +98,30 @@ function checkUrls(urls: string[]): string[] {
   return urls;
 }
 
+function readWsUrl(file: RpcConfigFile): string | null {
+  const value = file.wsUrl;
+  if (value === undefined) {
+    return null;
+  }
+  const name = `${RPC_CONFIG_FILE} wsUrl`;
+  let parsed: URL;
+  try {
+    parsed = new URL(typeof value === 'string' ? value : '');
+  } catch {
+    throw new InvalidEnvError(name, 'a ws:// or wss:// URL');
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new InvalidEnvError(name, 'a ws:// or wss:// URL');
+  }
+  if (parsed.username || parsed.password) {
+    throw new InvalidEnvError(
+      name,
+      'a URL without user:password@ (put the key in the path)',
+    );
+  }
+  return parsed.href;
+}
+
 function checkAllowedMethods(methods: string[]): string[] {
   const unchecked = methods.filter((method) => !(method in PARAM_CHECKS));
   if (unchecked.length > 0) {
@@ -154,6 +180,8 @@ export default registerAs('rpc', () => {
     urls: checkUrls(
       readStringList(file, 'urls', ['https://ethereum-rpc.publicnode.com']),
     ),
+    // Optional: new heads arrive at once over it; polling covers its gaps.
+    wsUrl: readWsUrl(file),
     allowedMethods: checkAllowedMethods(
       readStringList(file, 'allowedMethods', ['eth_blockNumber']),
     ),

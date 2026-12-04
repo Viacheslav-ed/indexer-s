@@ -28,10 +28,29 @@ export class SeenFilter {
     if (addresses.length === 0) {
       return [];
     }
+    const reply = await this.redis.client.sendCommand<number[]>(
+      this.insertCommand(addresses),
+    );
+    return reply.map((added) => added === 1);
+  }
 
-    // BF.INSERT creates the filter on first use, so no process has to
-    // reserve it before the others.
+  // Tells, for each 20-byte address, whether the filter holds it.
+  async has(addresses: Buffer[]): Promise<boolean[]> {
+    if (addresses.length === 0) {
+      return [];
+    }
     const reply = await this.redis.client.sendCommand<number[]>([
+      'BF.MEXISTS',
+      this.key,
+      ...addresses,
+    ]);
+    return reply.map((found) => found === 1);
+  }
+
+  // The insert as a command, for a caller's MULTI. BF.INSERT creates the
+  // filter on first use, so no process has to reserve it before the others.
+  insertCommand(addresses: Buffer[]): Array<string | Buffer> {
+    return [
       'BF.INSERT',
       this.key,
       'CAPACITY',
@@ -40,7 +59,6 @@ export class SeenFilter {
       String(ERROR_RATE),
       'ITEMS',
       ...addresses,
-    ]);
-    return reply.map((added) => added === 1);
+    ];
   }
 }

@@ -7,7 +7,11 @@ export type ProviderFailureKind =
   | 'node_error'
   // The node lacks the method: another provider may have it, and the
   // provider stays healthy for every other method.
-  | 'unsupported';
+  | 'unsupported'
+  // The node has not imported the data yet, such as a block just past its
+  // head: another provider may have it, and a lag of a block or two near the
+  // head is no fault.
+  | 'behind';
 
 const MAX_TEXT = 200;
 
