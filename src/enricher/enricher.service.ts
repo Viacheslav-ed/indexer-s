@@ -8,6 +8,7 @@ import {
 import { type ConfigType } from '@nestjs/config';
 import { Counter, Gauge, Histogram, Registry } from 'prom-client';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { BACKFILL_TOUCHED_STREAM } from '../backfill/backfill-store';
 import rpcConfig from '../config/rpc.config';
 import { LISTED_TOKENS } from '../config/tokens';
 import { type TouchedRecord, TOUCHED_STREAM } from '../live/live-store';
@@ -36,8 +37,18 @@ const TOKEN_FILTER_ERROR = 0.001;
 
 type Stage = 'read' | 'enrich' | 'commit';
 
-// Reads the balances and kinds that live asks for on the touched stream and
-// puts them on the writes stream. The records of a read, the tokens it met
+interface Source {
+  name: 'live' | 'backfill';
+  key: string;
+  // The id after which this consumer's pending entries are read, or '>' once
+  // they are all read and only new entries are.
+  cursor: string;
+  depth: number;
+}
+
+// Reads the balances and kinds that live and the backfill ask for on their
+// touched streams and puts them on the writes stream. The backfill's entries
+// are read only while live has none, so they never hold up the head. The records of a read, the tokens it met
 // and the acknowledgement of its entries go in one MULTI, so a crash leaves
 // the entries pending and they are read again: every read is a state at a
 // block, so reading it twice changes nothing.
@@ -47,19 +58,16 @@ export class EnricherService
 {
   private readonly logger = new Logger(EnricherService.name);
   private readonly stop = new AbortController();
-  private readonly touchedKey: string;
+  // Live's stream first: it is read before the backfill's every step.
+  private readonly sources: [Source, Source];
   private readonly writesKey: string;
   private readonly tokens: BloomFilter;
   private readonly listed: readonly string[];
   private loop: Promise<void> | null = null;
   private reader: RedisClient | null = null;
-  // The id after which this consumer's pending entries are read, or '>' once
-  // they are all read and only new entries are.
-  private cursor = '0';
   private stage: Stage = 'read';
   // The entries of the step, for the failure log.
   private entries: string | null = null;
-  private queueDepth = 0;
   private lastBlock: number | null = null;
   private readonly totals = {
     entries: 0,
@@ -89,7 +97,16 @@ export class EnricherService
     stats: StatsService,
   ) {
     const chainId = rpcSettings.chainId;
-    this.touchedKey = chainKey(chainId, TOUCHED_STREAM);
+    const source = (name: Source['name'], stream: string): Source => ({
+      name,
+      key: chainKey(chainId, stream),
+      cursor: '0',
+      depth: 0,
+    });
+    this.sources = [
+      source('live', TOUCHED_STREAM),
+      source('backfill', BACKFILL_TOUCHED_STREAM),
+    ];
     this.writesKey = chainKey(chainId, WRITES_STREAM);
     this.tokens = new BloomFilter(
       redis,
@@ -151,11 +168,18 @@ export class EnricherService
           }
         },
       });
-    gauge(
-      'indexer_enricher_queue_depth',
-      'Entries on the touched stream not yet handled',
-      () => this.queueDepth,
-    );
+    const sources = this.sources;
+    new Gauge({
+      name: 'indexer_enricher_queue_depth',
+      help: 'Entries on a touched stream not yet handled',
+      labelNames: ['stream'],
+      registers: [registry],
+      collect() {
+        for (const { name, depth } of sources) {
+          this.set({ stream: name }, depth);
+        }
+      },
+    });
     gauge(
       'indexer_enricher_lag_blocks',
       'Blocks between the head and the newest block read',
@@ -165,7 +189,7 @@ export class EnricherService
   }
 
   async onApplicationBootstrap() {
-    await this.createGroup();
+    await this.createGroups();
     this.reader = await this.redis.openConnection();
     this.loop = this.run();
   }
@@ -188,8 +212,9 @@ export class EnricherService
 
   snapshot() {
     return {
-      stream: this.touchedKey,
-      queueDepth: this.queueDepth,
+      queueDepth: Object.fromEntries(
+        this.sources.map(({ name, depth }) => [name, depth]),
+      ),
       lastBlock: this.lastBlock,
       lagBlocks: this.lagBlocks(),
       listedTokens: this.listed.length,
@@ -210,14 +235,16 @@ export class EnricherService
 
   // A Redis restarted without its data, or a deleted stream, loses the
   // group; reads then fail with NOGROUP until it is created again.
-  private async createGroup() {
-    try {
-      await this.redis.client.xGroupCreate(this.touchedKey, GROUP, '0', {
-        MKSTREAM: true,
-      });
-    } catch (error) {
-      if (!(error instanceof Error && error.message.includes('BUSYGROUP'))) {
-        throw error;
+  private async createGroups() {
+    for (const { key } of this.sources) {
+      try {
+        await this.redis.client.xGroupCreate(key, GROUP, '0', {
+          MKSTREAM: true,
+        });
+      } catch (error) {
+        if (!(error instanceof Error && error.message.includes('BUSYGROUP'))) {
+          throw error;
+        }
       }
     }
   }
@@ -232,9 +259,11 @@ export class EnricherService
         }
         this.fail(error);
         // The entries of the failed step are pending: read them again.
-        this.cursor = '0';
+        for (const source of this.sources) {
+          source.cursor = '0';
+        }
         if (error instanceof Error && error.message.includes('NOGROUP')) {
-          await this.createGroup().catch(() => undefined);
+          await this.createGroups().catch(() => undefined);
         }
         await sleep(RETRY_MS, undefined, { signal: this.stop.signal }).catch(
           () => undefined,
@@ -246,10 +275,11 @@ export class EnricherService
   private async step() {
     this.stage = 'read';
     this.entries = null;
-    const entries = await this.read();
-    this.queueDepth = await this.redis.client.xLen(this.touchedKey);
+    const { source, entries } = await this.read();
+    for (const item of this.sources) {
+      item.depth = await this.redis.client.xLen(item.key);
+    }
     if (entries.length === 0) {
-      this.cursor = '>';
       return;
     }
 
@@ -264,13 +294,15 @@ export class EnricherService
       last = Math.max(last, block);
     }
     this.entries =
-      `entries ${entries[0].id}..${entries[entries.length - 1].id}` +
+      `${source.name} entries ${entries[0].id}..${entries[entries.length - 1].id}` +
       (touched.length > 0 ? `, blocks ${first}..${last}` : '');
 
     this.stage = 'enrich';
     const result = await enrich(this.rpc, touched, {
       listed: this.listed,
-      head: this.rpc.knownHead(),
+      // Before the first healthcheck the pool knows no head, and a backfill
+      // record's old block would then be read as it is.
+      head: this.rpc.knownHead() ?? (await this.rpc.freshHead()),
       knownTokens: (tokens) =>
         this.tokens.has(tokens.map((token) => toBytes(token))),
       observe: (calls) => this.multicallCalls.observe(calls),
@@ -291,7 +323,7 @@ export class EnricherService
     // counts the stream's length.
     tx.addCommand([
       'XACKDEL',
-      this.touchedKey,
+      source.key,
       GROUP,
       'IDS',
       String(ids.length),
@@ -299,26 +331,50 @@ export class EnricherService
     ]);
     await tx.exec();
 
-    if (this.cursor !== '>') {
-      this.cursor = ids[ids.length - 1];
+    if (source.cursor !== '>') {
+      source.cursor = ids[ids.length - 1];
     }
     this.count(entries.length, touched, result);
   }
 
+  // Live's entries if it has any, else the backfill's. With neither, it waits
+  // on live's stream alone, so a backfill entry that comes meanwhile waits
+  // READ_BLOCK_MS at most.
   private async read() {
-    if (!this.reader) {
+    for (const source of this.sources) {
+      const entries = await this.readFrom(source, false);
+      if (entries.length > 0) {
+        return { source, entries };
+      }
+    }
+    const live = this.sources[0];
+    return { source: live, entries: await this.readFrom(live, true) };
+  }
+
+  // The source's pending entries first; once they are all read, new ones.
+  private async readFrom(source: Source, block: boolean) {
+    const reader = this.reader;
+    if (!reader) {
       throw new Error('The Redis reader is closed');
     }
-    const reply = await this.reader.xReadGroup(
-      GROUP,
-      CONSUMER,
-      { key: this.touchedKey, id: this.cursor },
-      {
-        COUNT: READ_COUNT,
-        ...(this.cursor === '>' ? { BLOCK: READ_BLOCK_MS } : {}),
-      },
-    );
-    return reply?.[0]?.messages ?? [];
+    const once = async () => {
+      const reply = await reader.xReadGroup(
+        GROUP,
+        CONSUMER,
+        { key: source.key, id: source.cursor },
+        {
+          COUNT: READ_COUNT,
+          ...(block && source.cursor === '>' ? { BLOCK: READ_BLOCK_MS } : {}),
+        },
+      );
+      return reply?.[0]?.messages ?? [];
+    };
+    const entries = await once();
+    if (entries.length > 0 || source.cursor === '>') {
+      return entries;
+    }
+    source.cursor = '>';
+    return once();
   }
 
   // An entry deleted while pending comes back with no message.

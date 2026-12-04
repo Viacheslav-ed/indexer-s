@@ -4,16 +4,17 @@ indexer-s: an EVM blockchain indexer on NestJS, Redis and PostgreSQL. Its main r
 
 ## State and target
 
-- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, routing of `eth_getBlockReceipts` to the providers that have it, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `live`, `enricher`, `writer`), and every process serves `/stats` and `/metrics`.
+- **Now:** `src/rpc/` is a pool over every provider of `rpcconfig.json`: a capability probe, an adaptive concurrency limit per provider, JSON-RPC batches, retries on provider failures only, routing of `eth_getBlockReceipts` to the providers that have it, and hedged calls; `/rpc/call` proxies the allowed methods. `ROLE` picks the modules a process runs (`src/config/roles.ts`: `api`, `live`, `backfill`, `enricher`, `writer`), and every process serves `/stats` and `/metrics`.
   - `live` (`src/live/`) follows the chain head and handles reorganisations. For each block it puts address records on the `{chain}:s:writes` stream and balance reads on the `{chain}:s:touched` stream. It waits once `{chain}:s:touched` holds `LIVE_MAX_QUEUE_ENTRIES` entries.
-  - `enricher` (`src/enricher/`) reads `{chain}:s:touched` in a consumer group. It reads native and token balances and the metadata of each new token through Multicall3, and the kind of each new address through `eth_getCode`. It puts the records on `{chain}:s:writes`, and deletes the entries it has read.
+  - `backfill` (`src/backfill/`) finds the addresses of the blocks below live's first block. Once the head is 128 blocks past that block, it puts ranges of 1000 blocks on the `{chain}:backfill:ranges` stream once, the newest first. Its workers take the ranges in a consumer group and take over a range left pending for 10 minutes. From the headers and receipts of a range it puts address records on `{chain}:s:writes` and the new addresses on `{chain}:s:touched:backfill`. It waits while a range would take `{chain}:s:writes` past half of `LIVE_MAX_QUEUE_ENTRIES` entries or `{chain}:s:touched:backfill` past all of them.
+  - `enricher` (`src/enricher/`) reads `{chain}:s:touched` in a consumer group, and `{chain}:s:touched:backfill` only while `{chain}:s:touched` has no entries for it. It reads native and token balances and the metadata of each new token through Multicall3, and the kind of each new address through `eth_getCode`. It puts the records on `{chain}:s:writes`, and deletes the entries it has read.
   - `writer` (`src/writer/`) upserts the records of `{chain}:s:writes` into PostgreSQL (`src/database/`).
-  - Redis holds the streams, the live checkpoint, the hashes of the last 128 blocks, and the Bloom filters of seen addresses and of tokens with read metadata (`src/redis/`).
+  - Redis holds the streams, the live checkpoint, the hashes of the last 128 blocks, the block the backfill ends below, and the Bloom filters of seen addresses and of tokens with read metadata (`src/redis/`).
 - **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md) holds the requirements, the decisions and the stages.
 - **Target:** separate processes joined by Redis Streams:
   - an RPC pool that spreads load across every healthy provider, with batching and a concurrency limit per provider;
   - a live tracker of new heads that handles reorganisations;
-  - a backfill over block ranges with checkpoints;
+  - a backfill over block ranges that resumes after a restart;
   - an extractor of addresses from blocks and receipts;
   - an enricher that reads native and token balances through Multicall3;
   - one writer of bulk upserts to PostgreSQL.

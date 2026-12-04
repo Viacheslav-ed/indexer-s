@@ -26,6 +26,7 @@ describe('hasRole', () => {
     expect(hasRole(undefined, 'writer')).toBe(true);
     expect(hasRole('live', 'live')).toBe(true);
     expect(hasRole('enricher', 'enricher')).toBe(true);
+    expect(hasRole('backfill', 'backfill')).toBe(true);
   });
 
   it('answers false for an invalid ROLE instead of throwing', () => {

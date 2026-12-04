@@ -24,7 +24,9 @@ const GROUP = 'writer';
 // One name across restarts: a restarted writer finds the entries it read but
 // never acknowledged in its own pending list.
 const CONSUMER = 'writer';
-const READ_COUNT = 100;
+// An entry of the backfill holds up to 1000 records, so a read of this many
+// carries a batch at most 10 000 records past batchRecords.
+const READ_COUNT = 10;
 // A read blocks no longer than this, so the loop sees the batch deadline
 // and the stop at least this often.
 const READ_BLOCK_MAX_MS = 1000;

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConditionalModule, ConfigModule } from '@nestjs/config';
 import { ApiModule } from './api/api.module';
+import { BackfillModule } from './backfill/backfill.module';
 import { EnricherModule } from './enricher/enricher.module';
 import appConfig from './config/app.config';
 import databaseConfig from './config/database.config';
@@ -33,6 +34,9 @@ import { WriterModule } from './writer/writer.module';
     ),
     ConditionalModule.registerWhen(LiveModule, (env) =>
       hasRole(env.ROLE, 'live'),
+    ),
+    ConditionalModule.registerWhen(BackfillModule, (env) =>
+      hasRole(env.ROLE, 'backfill'),
     ),
     ConditionalModule.registerWhen(EnricherModule, (env) =>
       hasRole(env.ROLE, 'enricher'),

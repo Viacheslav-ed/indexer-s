@@ -27,6 +27,8 @@ export interface Log {
 export interface Receipt {
   transactionHash: string;
   blockHash: string;
+  from: string;
+  to: string | null;
   contractAddress: string | null;
   logs: Log[];
 }
@@ -97,9 +99,7 @@ function parseTransaction(value: unknown, index: number): Transaction {
   };
 }
 
-// A block fetched with full transactions.
-export function parseBlock(value: unknown): Block {
-  const block = fields(value, 'the block');
+function headerFields(block: Fields): Omit<Block, 'transactions'> {
   const withdrawals =
     block.withdrawals === undefined || block.withdrawals === null
       ? []
@@ -110,11 +110,34 @@ export function parseBlock(value: unknown): Block {
     parentHash: matching(block.parentHash, HASH, 'the parent hash'),
     timestamp: safeQuantity(block.timestamp, 'the timestamp'),
     miner: address(block.miner, 'the miner'),
+    withdrawals: withdrawals.map((item, i) =>
+      address(fields(item, `withdrawal ${i}`).address, `withdrawal ${i}`),
+    ),
+  };
+}
+
+// A block fetched with full transactions.
+export function parseBlock(value: unknown): Block {
+  const block = fields(value, 'the block');
+  return {
+    ...headerFields(block),
     transactions: list(block.transactions, 'transactions').map(
       parseTransaction,
     ),
-    withdrawals: withdrawals.map((item, i) =>
-      address(fields(item, `withdrawal ${i}`).address, `withdrawal ${i}`),
+  };
+}
+
+export interface BlockHeader extends Omit<Block, 'transactions'> {
+  transactionHashes: string[];
+}
+
+// A block fetched with transaction hashes only.
+export function parseHeader(value: unknown): BlockHeader {
+  const block = fields(value, 'the block');
+  return {
+    ...headerFields(block),
+    transactionHashes: list(block.transactions, 'transactions').map((hash, i) =>
+      matching(hash, HASH, `transaction ${i} hash`),
     ),
   };
 }
@@ -126,6 +149,8 @@ export function parseReceipts(value: unknown): Receipt[] {
     return {
       transactionHash: matching(receipt.transactionHash, HASH, `${what} hash`),
       blockHash: matching(receipt.blockHash, HASH, `${what} block hash`),
+      from: address(receipt.from, `${what} from`),
+      to: optionalAddress(receipt.to, `${what} to`),
       contractAddress: optionalAddress(
         receipt.contractAddress,
         `${what} contract`,
@@ -154,4 +179,32 @@ export function receiptsMatch(block: Block, receipts: Receipt[]): boolean {
         receipt.transactionHash === block.transactions[i].hash,
     )
   );
+}
+
+// The block of a header, its transactions taken from the receipts, which
+// carry the sender and the recipient but no nonce. Null when the receipts
+// are not the block's.
+export function blockFromReceipts(
+  header: BlockHeader,
+  receipts: Receipt[],
+): Block | null {
+  const { transactionHashes, ...rest } = header;
+  const fits =
+    receipts.length === transactionHashes.length &&
+    receipts.every(
+      (receipt, i) =>
+        receipt.blockHash === header.hash &&
+        receipt.transactionHash === transactionHashes[i],
+    );
+  return fits
+    ? {
+        ...rest,
+        transactions: receipts.map((receipt) => ({
+          hash: receipt.transactionHash,
+          from: receipt.from,
+          to: receipt.to,
+          nonce: null,
+        })),
+      }
+    : null;
 }
