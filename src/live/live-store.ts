@@ -22,11 +22,20 @@ export type TouchedRecord =
   | { type: 'token'; address: string; token: string; block: number }
   | { type: 'new'; address: string; block: number };
 
-interface AddressRecord {
+export interface AddressRecord {
   type: 'address';
   address: string;
   block: number;
   nonce?: number;
+}
+
+export function addressRecords(block: BlockActivity): AddressRecord[] {
+  return [...block.addresses].map(([address, nonce]) => ({
+    type: 'address',
+    address,
+    block: block.number,
+    ...(nonce === null ? {} : { nonce }),
+  }));
 }
 
 const ADDRESS_BYTES = 20;
@@ -180,14 +189,7 @@ export class LiveStore {
     newAddresses: string[],
     expected: number | null,
   ): Promise<void> {
-    const writes: AddressRecord[] = [...block.addresses].map(
-      ([address, nonce]) => ({
-        type: 'address',
-        address,
-        block: block.number,
-        ...(nonce === null ? {} : { nonce }),
-      }),
-    );
+    const writes = addressRecords(block);
     const touched = touchedRecords(
       block.natives,
       newAddresses,

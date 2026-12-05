@@ -21,7 +21,7 @@ import { HeadWatcher } from './head-watcher';
 import { LiveStore } from './live-store';
 
 // Blocks fetched at once while live catches up with the head.
-const FETCH_AHEAD = 8;
+export const FETCH_AHEAD = 8;
 const RETRY_MS = 1000;
 // After this, shutdown goes on; a block not committed is processed again on
 // start.
