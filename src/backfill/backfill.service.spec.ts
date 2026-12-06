@@ -7,7 +7,7 @@ import { WINDOW } from '../live/live-store';
 import { type StatsService } from '../metrics/stats.service';
 import { type RedisService } from '../redis/redis.service';
 import { SeenFilter } from '../redis/seen-filter';
-import { RpcUnavailableError } from '../rpc/rpc.errors';
+import { RpcRequestError } from '../rpc/rpc.errors';
 import { type RpcCall, type RpcService } from '../rpc/rpc.service';
 import { BackfillStore, CLAIM_IDLE_MS } from './backfill-store';
 import { BackfillService } from './backfill.service';
@@ -256,10 +256,11 @@ class FakeRedis {
   }
 }
 
-// `missing`: blocks whose receipts no provider gives.
+// `refused`: blocks whose receipts every provider refuses, a failure the
+// scan does not retry.
 function fakeRpc(
   blocks: Map<number, RpcBlock>,
-  missing = new Set<number>(),
+  refused = new Set<number>(),
   head: number | null = 10_000,
 ) {
   return {
@@ -269,10 +270,10 @@ function fakeRpc(
         calls.map((call) => {
           const number = Number(call.params[0]);
           const block = blocks.get(number);
-          if (call.method === 'eth_getBlockReceipts' && missing.has(number)) {
+          if (call.method === 'eth_getBlockReceipts' && refused.has(number)) {
             return {
               ok: false,
-              error: new RpcUnavailableError('every provider failed', []),
+              error: new RpcRequestError(-32000, 'response too large'),
             };
           }
           return {
@@ -367,9 +368,9 @@ describe('BackfillService', () => {
   it('reaches block 0 after a failed range and a restart, with no gap and no duplicate', async () => {
     const blocks = chain(2500);
     redis.ckpt.set('live:start', '2500');
-    const missing = new Set([1200]);
+    const refused = new Set([1200]);
 
-    const first = await start(redis, fakeRpc(blocks, missing));
+    const first = await start(redis, fakeRpc(blocks, refused));
     // The range 500..1499 fails and waits; the others are done.
     await until(() => redis.acked.length === 2);
     expect(first.snapshot()).toMatchObject({ failures: 1, ranges: 2 });
@@ -380,8 +381,8 @@ describe('BackfillService', () => {
     ]);
 
     // The restarted process takes its own range back without waiting.
-    missing.clear();
-    const second = await start(redis, fakeRpc(blocks, missing));
+    refused.clear();
+    const second = await start(redis, fakeRpc(blocks, refused));
     await until(() => redis.ranges.length === 0);
 
     expect(redis.acked).toHaveLength(3);

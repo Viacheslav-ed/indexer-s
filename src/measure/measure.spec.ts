@@ -5,12 +5,17 @@ import {
   type RpcBlock,
 } from '../../test/fixtures/chain';
 import { RANGE_BLOCKS } from '../backfill/backfill-store';
+import { RETRY_WAITS_MS } from '../backfill/scan';
 import { WINDOW } from '../live/live-store';
 import { FETCH_AHEAD } from '../live/live.service';
 import { RpcUnavailableError } from '../rpc/rpc.errors';
 import { type RpcCall, type RpcService } from '../rpc/rpc.service';
 import { type MergedBatch } from '../writer/write-records';
 import { measure, parseOptions, UsageError } from './measure';
+
+jest.mock('node:timers/promises', () =>
+  jest.requireActual<object>('../../test/fixtures/timers'),
+);
 
 const PARENT = `0x${'11'.repeat(32)}`;
 
@@ -304,14 +309,23 @@ describe('measure', () => {
   });
 
   it('stops at a block no provider serves', async () => {
-    const { rpc } = fakeRpc(chain(0, 4), 5 + WINDOW);
-    const { write } = fakeWriter();
+    jest.useFakeTimers();
+    try {
+      const { rpc } = fakeRpc(chain(0, 4), 5 + WINDOW);
+      const { write } = fakeWriter();
 
-    await expect(
-      measure(
-        { rpc, write, batchRecords: 1000, log },
-        { mode: 'backfill', from: 0, to: 5 },
-      ),
-    ).rejects.toThrow(RpcUnavailableError);
+      const run = expect(
+        measure(
+          { rpc, write, batchRecords: 1000, log },
+          { mode: 'backfill', from: 0, to: 5 },
+        ),
+      ).rejects.toThrow(RpcUnavailableError);
+      await jest.advanceTimersByTimeAsync(
+        RETRY_WAITS_MS.reduce((sum, wait) => sum + wait, 0),
+      );
+      await run;
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
