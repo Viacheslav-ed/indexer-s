@@ -31,7 +31,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit() {
     if (!this.config.url) {
-      throw new Error('DATABASE_URL is required by the writer role');
+      throw new Error(
+        'DATABASE_URL is required by the writer role and the measure script',
+      );
     }
 
     const pool = new Pool({

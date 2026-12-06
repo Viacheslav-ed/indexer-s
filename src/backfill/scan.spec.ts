@@ -5,9 +5,13 @@ import {
   type RpcBlock,
 } from '../../test/fixtures/chain';
 import { ChainDataError } from '../live/chain-data';
-import { RpcUnavailableError } from '../rpc/rpc.errors';
+import { RpcRequestError, RpcUnavailableError } from '../rpc/rpc.errors';
 import { type RpcCall, type RpcService } from '../rpc/rpc.service';
-import { FETCH_BLOCKS, scanRange } from './scan';
+import { BATCH_BLOCKS, FETCH_BLOCKS, RETRY_WAITS_MS, scanRange } from './scan';
+
+jest.mock('node:timers/promises', () =>
+  jest.requireActual<object>('../../test/fixtures/timers'),
+);
 
 const PARENT = `0x${'11'.repeat(32)}`;
 
@@ -67,7 +71,37 @@ function fakeRpc(
   return { rpc, batches };
 }
 
+// `refusals`: how many times no provider serves a call, by method and tag.
+function refusingRpc(
+  blocks: Map<number, RpcBlock>,
+  refusals: Record<string, number>,
+  overrides: Partial<Record<string, unknown>> = {},
+) {
+  const { rpc: chainRpc } = fakeRpc(blocks, overrides);
+  const batches: RpcCall[][] = [];
+  const left = { ...refusals };
+  const rpc = {
+    batch: async (calls: RpcCall[]) => {
+      batches.push(calls);
+      const results = await chainRpc.batch(calls);
+      return results.map((result, i) => {
+        const key = `${calls[i].method}:${calls[i].params[0] as string}`;
+        if ((left[key] ?? 0) === 0) {
+          return result;
+        }
+        left[key] -= 1;
+        return {
+          ok: false,
+          error: new RpcUnavailableError('every provider failed', []),
+        };
+      });
+    },
+  } as unknown as RpcService;
+  return { rpc, batches };
+}
+
 const signal = new AbortController().signal;
+const allWaits = RETRY_WAITS_MS.reduce((sum, wait) => sum + wait, 0);
 
 describe('scanRange', () => {
   it('finds every active address with its first and last block', async () => {
@@ -114,13 +148,22 @@ describe('scanRange', () => {
     );
   });
 
-  it(`fetches ${FETCH_BLOCKS} blocks a batch`, async () => {
+  it(`asks for ${BATCH_BLOCKS} blocks a batch, ${FETCH_BLOCKS} at once`, async () => {
     const { rpc, batches } = fakeRpc(chain(FETCH_BLOCKS + 1));
 
     const scanned = await scanRange(rpc, { from: 0, to: FETCH_BLOCKS }, signal);
 
     expect(scanned.blocks).toBe(FETCH_BLOCKS + 1);
-    expect(batches.map((batch) => batch.length)).toEqual([2 * FETCH_BLOCKS, 2]);
+    expect(batches.map((batch) => batch.length)).toEqual([
+      ...Array<number>(FETCH_BLOCKS / BATCH_BLOCKS).fill(2 * BATCH_BLOCKS),
+      2,
+    ]);
+    expect(batches.flat().map((call) => [call.method, call.params[0]])).toEqual(
+      Array.from({ length: FETCH_BLOCKS + 1 }, (_, n) => [
+        ['eth_getBlockByNumber', `0x${n.toString(16)}`],
+        ['eth_getBlockReceipts', `0x${n.toString(16)}`],
+      ]).flat(),
+    );
   });
 
   it("throws on receipts that are not the block's", async () => {
@@ -147,17 +190,122 @@ describe('scanRange', () => {
     );
   });
 
-  it('throws when no provider has the block', async () => {
-    const { rpc } = fakeRpc(chain(1), {
-      'eth_getBlockReceipts:0x0': new RpcUnavailableError(
-        'every provider failed',
-        [],
-      ),
+  it('throws when one batch of a group fails while the others are in flight', async () => {
+    const { rpc: chainRpc } = fakeRpc(chain(2 * FETCH_BLOCKS));
+    const failure = new RpcUnavailableError('every provider failed', []);
+    const sent: Promise<unknown>[] = [];
+    const rpc = {
+      batch: (batch: RpcCall[]) => {
+        const answer =
+          sent.length === 1
+            ? Promise.reject(failure)
+            : new Promise((resolve) => setTimeout(resolve, 5)).then(() =>
+                chainRpc.batch(batch),
+              );
+        sent.push(answer);
+        return answer;
+      },
+    } as unknown as RpcService;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      await expect(
+        scanRange(rpc, { from: 0, to: 2 * FETCH_BLOCKS - 1 }, signal),
+      ).rejects.toBe(failure);
+      await Promise.allSettled(sent);
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(sent).toHaveLength((2 * FETCH_BLOCKS) / BATCH_BLOCKS);
+    expect(unhandled).toEqual([]);
+  });
+
+  describe('when no provider serves a call', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('sends that call again after each wait', async () => {
+      const { rpc, batches } = refusingRpc(chain(2), {
+        'eth_getBlockReceipts:0x1': RETRY_WAITS_MS.length,
+      });
+
+      const scan = scanRange(rpc, { from: 0, to: 1 }, signal);
+      for (const [i, wait] of RETRY_WAITS_MS.entries()) {
+        await jest.advanceTimersByTimeAsync(wait - 1);
+        expect(batches).toHaveLength(i + 1);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(batches).toHaveLength(i + 2);
+      }
+
+      await expect(scan).resolves.toMatchObject({ blocks: 2 });
+      expect(batches[0]).toHaveLength(4);
+      expect(batches.slice(1)).toEqual(
+        RETRY_WAITS_MS.map(() => [
+          { method: 'eth_getBlockReceipts', params: ['0x1'], required: true },
+        ]),
+      );
+    });
+
+    it('throws once the last retry is refused', async () => {
+      const { rpc, batches } = refusingRpc(chain(1), {
+        'eth_getBlockReceipts:0x0': RETRY_WAITS_MS.length + 1,
+      });
+
+      const scan = expect(
+        scanRange(rpc, { from: 0, to: 0 }, signal),
+      ).rejects.toThrow(RpcUnavailableError);
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await scan;
+      expect(batches).toHaveLength(RETRY_WAITS_MS.length + 1);
+    });
+
+    it('stops the retries of the group fetched ahead when the scan fails', async () => {
+      const { rpc, batches } = refusingRpc(
+        chain(FETCH_BLOCKS + 1),
+        { [`eth_getBlockReceipts:0x${FETCH_BLOCKS.toString(16)}`]: 1 },
+        { 'eth_getBlockReceipts:0x0': new RpcRequestError(-32000, 'refused') },
+      );
+
+      const scan = expect(
+        scanRange(rpc, { from: 0, to: FETCH_BLOCKS }, signal),
+      ).rejects.toThrow(RpcRequestError);
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await scan;
+      expect(batches).toHaveLength(FETCH_BLOCKS / BATCH_BLOCKS + 1);
+    });
+
+    it('stops waiting when the signal is aborted', async () => {
+      const stop = new AbortController();
+      const { rpc, batches } = refusingRpc(chain(1), {
+        'eth_getBlockReceipts:0x0': 1,
+      });
+
+      const scan = expect(
+        scanRange(rpc, { from: 0, to: 0 }, stop.signal),
+      ).rejects.toThrow();
+      await jest.advanceTimersByTimeAsync(RETRY_WAITS_MS[0] - 1);
+      stop.abort();
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await scan;
+      expect(batches).toHaveLength(1);
+    });
+  });
+
+  it('does not send a call again on a request error', async () => {
+    const { rpc, batches } = fakeRpc(chain(1), {
+      'eth_getBlockReceipts:0x0': new RpcRequestError(-32000, 'too large'),
     });
 
     await expect(scanRange(rpc, { from: 0, to: 0 }, signal)).rejects.toThrow(
-      RpcUnavailableError,
+      RpcRequestError,
     );
+    expect(batches).toHaveLength(1);
   });
 
   it('stops when the signal is aborted', async () => {
