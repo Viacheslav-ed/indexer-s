@@ -1,7 +1,13 @@
 import { addr } from '../../test/fixtures/chain';
 import { FakeState } from '../../test/fixtures/multicall';
 import { type TouchedRecord } from '../live/live-store';
-import { RpcUnavailableError } from '../rpc/rpc.errors';
+import { RpcRequestError, RpcUnavailableError } from '../rpc/rpc.errors';
+import { RETRY_WAITS_MS } from '../rpc/retry';
+import {
+  type RpcCall,
+  type RpcResult,
+  type RpcService,
+} from '../rpc/rpc.service';
 import { AbiError } from './abi';
 import { mergeRecords, parseRecord } from '../writer/write-records';
 import {
@@ -11,6 +17,12 @@ import {
   parseTouched,
   RECENT_STATE_BLOCKS,
 } from './enrich';
+import { ADDRESSES_PER_KIND_CALL, KINDS_INITCODE } from './kinds';
+import { MULTICALLS_PER_BATCH } from './multicall';
+
+jest.mock('node:timers/promises', () =>
+  jest.requireActual<object>('../../test/fixtures/timers'),
+);
 
 const ALICE = addr('alice');
 const BOB = addr('bob');
@@ -79,6 +91,7 @@ function options(state: FakeState, known: string[] = []): EnrichOptions {
     knownTokens: (tokens) =>
       Promise.resolve(tokens.map((t) => known.includes(t))),
     observe: () => undefined,
+    signal: new AbortController().signal,
   };
 }
 
@@ -90,6 +103,27 @@ function written(records: unknown[]) {
 }
 
 const hex = (address: string) => address.slice(2);
+
+const isKindCall = (call: RpcCall) =>
+  (call.params[0] as { to?: string }).to === undefined;
+
+// Answers every kind call with `answer`, and the rest from `state`.
+function answeringKinds(
+  state: FakeState,
+  answer: () => RpcResult<unknown>,
+  kindBatches: RpcCall[][] = [],
+): RpcService {
+  return {
+    ...state.rpc,
+    batch: (calls: RpcCall[]) => {
+      if (!isKindCall(calls[0])) {
+        return state.rpc.batch(calls);
+      }
+      kindBatches.push(calls);
+      return Promise.resolve(calls.map(answer));
+    },
+  } as unknown as RpcService;
+}
 
 describe('enrich', () => {
   it('reads a plain token, skips a reverting one and follows a rebasing one', async () => {
@@ -245,12 +279,24 @@ describe('enrich', () => {
     ).rejects.toBeInstanceOf(AbiError);
   });
 
-  it('writes no snapshot for an address whose code it could not read', async () => {
+  it('throws on an answer the kind initcode cannot have given', async () => {
     const state = chain();
-    state.code[NEWBIE] = 'not code';
+    const rpc = answeringKinds(state, () => ({ ok: true, result: '0x07' }));
+
+    await expect(
+      enrich(rpc, [fresh(NEWBIE, 10)], options(state)),
+    ).rejects.toBeInstanceOf(AbiError);
+  });
+
+  it('writes no snapshot for an address whose kind a node refused', async () => {
+    const state = chain();
+    const rpc = answeringKinds(state, () => ({
+      ok: false,
+      error: new RpcRequestError(-32000, 'max initcode size exceeded'),
+    }));
 
     const result = await enrich(
-      state.rpc,
+      rpc,
       [fresh(NEWBIE, 10)],
       options(state, [LISTED, OTHER_LISTED]),
     );
@@ -272,6 +318,20 @@ describe('enrich', () => {
       [fresh(NEWBIE, 10), fresh(PLAIN, 10), fresh(ALICE, 10)],
       options(state, [LISTED, OTHER_LISTED]),
     );
+
+    expect(state.calls.flat().filter(isKindCall)).toEqual([
+      {
+        method: 'eth_call',
+        params: [
+          {
+            data: expect.stringMatching(
+              new RegExp(`${hex(NEWBIE)}${hex(PLAIN)}${hex(ALICE)}$`),
+            ) as unknown,
+          },
+          '0xa',
+        ],
+      },
+    ]);
 
     expect(result.records).toEqual(
       expect.arrayContaining([
@@ -384,13 +444,161 @@ describe('enrich', () => {
     expect(state.calls).toHaveLength(1);
   });
 
-  it('throws when no provider answers', async () => {
+  it(`sends ${MULTICALLS_PER_BATCH} eth_calls a pool batch, the batches at once`, async () => {
     const state = chain();
-    state.failBatches = 1;
+    const holders = Array.from(
+      { length: CALLS_PER_MULTICALL * 4 + 1 },
+      (_, i) => addr(`holder-${i}`),
+    );
+    let inFlight = 0;
+    let most = 0;
+    const rpc = {
+      ...state.rpc,
+      batch: async (calls: RpcCall[]) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        await new Promise((resolve) => setImmediate(resolve));
+        inFlight -= 1;
+        return state.rpc.batch(calls);
+      },
+    } as unknown as RpcService;
 
-    await expect(
-      enrich(state.rpc, [native(ALICE, 10)], options(state)),
-    ).rejects.toBeInstanceOf(RpcUnavailableError);
+    await enrich(
+      rpc,
+      holders.map((holder) => token(holder, PLAIN, 10)),
+      options(state, [PLAIN]),
+    );
+
+    expect(state.calls.map((batch) => batch.length)).toEqual([
+      MULTICALLS_PER_BATCH,
+      MULTICALLS_PER_BATCH,
+      1,
+    ]);
+    expect(most).toBe(3);
+  });
+
+  it(`reads at most ${ADDRESSES_PER_KIND_CALL} kinds an eth_call, an eth_call a pool batch`, async () => {
+    const state = chain();
+    const newcomers = Array.from(
+      { length: ADDRESSES_PER_KIND_CALL + 1 },
+      (_, i) => addr(`newcomer-${i}`),
+    );
+    const last = newcomers[newcomers.length - 1];
+    state.code[last] = '0x6080';
+
+    const result = await enrich(
+      state.rpc,
+      newcomers.map((address) => fresh(address, 10)),
+      { ...options(state), listed: [] },
+    );
+
+    const kindBatches = state.calls.filter((batch) => isKindCall(batch[0]));
+    expect(kindBatches.map((batch) => batch.length)).toEqual([1, 1]);
+    const sent = kindBatches.map(([call]) => {
+      const { data } = call.params[0] as { data: string };
+      return data.slice(2 + KINDS_INITCODE.length);
+    });
+    expect(sent).toEqual([
+      newcomers.slice(0, ADDRESSES_PER_KIND_CALL).map(hex).join(''),
+      hex(last),
+    ]);
+    expect(result.snapshots).toBe(ADDRESSES_PER_KIND_CALL + 1);
+    expect(
+      result.records.filter((r) => r.type === 'snapshot' && r.kind === 2),
+    ).toEqual([{ type: 'snapshot', address: last, kind: 2, block: 10 }]);
+  });
+
+  describe('when no provider answers', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+    const allWaits = RETRY_WAITS_MS.reduce((sum, wait) => sum + wait, 0);
+
+    it('sends the calls again after a wait', async () => {
+      const state = chain();
+      state.failBatches = 1;
+
+      const result = enrich(
+        state.rpc,
+        [native(ALICE, 10), fresh(NEWBIE, 10)],
+        options(state),
+      );
+      await jest.advanceTimersByTimeAsync(RETRY_WAITS_MS[0]);
+
+      await expect(result).resolves.toMatchObject({ snapshots: 1 });
+      expect(state.calls.map((batch) => isKindCall(batch[0]))).toEqual([
+        false,
+        true,
+        false,
+      ]);
+    });
+
+    it('stops waiting when the signal is aborted', async () => {
+      const state = chain();
+      state.failBatches = 1;
+      const stop = new AbortController();
+
+      const result = expect(
+        enrich(state.rpc, [native(ALICE, 10)], {
+          ...options(state),
+          signal: stop.signal,
+        }),
+      ).rejects.toThrow();
+      await jest.advanceTimersByTimeAsync(RETRY_WAITS_MS[0] - 1);
+      stop.abort();
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await result;
+      expect(state.calls).toHaveLength(1);
+    });
+
+    it('sends nothing on a signal already aborted', async () => {
+      const state = chain();
+      const stop = new AbortController();
+      stop.abort();
+
+      await expect(
+        enrich(state.rpc, [native(ALICE, 10)], {
+          ...options(state),
+          signal: stop.signal,
+        }),
+      ).rejects.toThrow();
+      expect(state.calls).toHaveLength(0);
+    });
+
+    it('stops the kind retries when the Multicall fails', async () => {
+      const state = chain();
+      state.garble = true;
+      const kindBatches: RpcCall[][] = [];
+      const rpc = answeringKinds(
+        state,
+        () => ({
+          ok: false,
+          error: new RpcUnavailableError('every provider failed', []),
+        }),
+        kindBatches,
+      );
+
+      const result = expect(
+        enrich(rpc, [fresh(NEWBIE, 10)], options(state)),
+      ).rejects.toBeInstanceOf(AbiError);
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await result;
+      expect(kindBatches).toHaveLength(1);
+    });
+
+    it('throws once the last retry is refused', async () => {
+      const state = chain();
+      state.failBatches = RETRY_WAITS_MS.length + 1;
+
+      const result = expect(
+        enrich(state.rpc, [native(ALICE, 10)], options(state)),
+      ).rejects.toBeInstanceOf(RpcUnavailableError);
+      await jest.advanceTimersByTimeAsync(allWaits);
+
+      await result;
+      expect(state.calls).toHaveLength(RETRY_WAITS_MS.length + 1);
+    });
   });
 
   it('returns nothing for no records', async () => {

@@ -306,6 +306,7 @@ export class EnricherService
       knownTokens: (tokens) =>
         this.tokens.has(tokens.map((token) => toBytes(token))),
       observe: (calls) => this.multicallCalls.observe(calls),
+      signal: this.stop.signal,
     });
 
     this.stage = 'commit';

@@ -265,7 +265,7 @@ describe('EnricherService', () => {
   it('reads the entries again after the providers or the commit failed', async () => {
     const redis = new FakeRedis();
     const chain = state();
-    chain.failBatches = 1;
+    chain.throwBatches = 1;
     redis.failExecs = 1;
     redis.add([{ type: 'native', address: ALICE, block: 5 }]);
 

@@ -1,7 +1,7 @@
 import { type TouchedRecord } from '../live/live-store';
-import { RpcRequestError } from '../rpc/rpc.errors';
+import { withRetryScope } from '../rpc/retry';
 import { type RpcService } from '../rpc/rpc.service';
-import { ADDRESS_KINDS, type AddressKind } from '../writer/write-records';
+import { type AddressKind } from '../writer/write-records';
 import {
   callWithAddress,
   decodeDecimals,
@@ -11,7 +11,8 @@ import {
   SELECTORS,
   type SubCall,
 } from './abi';
-import { blockTag, type MulticallJob, runMulticalls } from './multicall';
+import { readKinds } from './kinds';
+import { type MulticallJob, runMulticalls } from './multicall';
 
 // Sub-calls in one eth_call. A balanceOf costs about 10k gas (an estimate),
 // so a full call stays far below the gas cap of public providers.
@@ -22,8 +23,6 @@ export const CALLS_PER_MULTICALL = 300;
 export const RECENT_STATE_BLOCKS = 64;
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
-const DELEGATION = /^0xef0100[0-9a-f]{40}$/i;
-const CODE = /^0x([0-9a-f]{2})*$/i;
 
 export type ReadKind = 'native' | 'balance' | 'decimals' | 'symbol' | 'code';
 
@@ -61,6 +60,7 @@ export interface EnrichOptions {
   // Tells, for each token, whether its metadata was read before.
   knownTokens: (tokens: string[]) => Promise<boolean[]>;
   observe: (calls: number) => void;
+  signal: AbortSignal;
 }
 
 interface Pair {
@@ -110,19 +110,6 @@ export function parseTouched(value: unknown): TouchedRecord | null {
     default:
       return null;
   }
-}
-
-// Null for an answer that is not code, which a broken provider sends.
-function kindOf(code: unknown): AddressKind | null {
-  if (typeof code !== 'string' || !CODE.test(code)) {
-    return null;
-  }
-  if (code === '0x') {
-    return ADDRESS_KINDS.eoa;
-  }
-  return DELEGATION.test(code)
-    ? ADDRESS_KINDS.delegated
-    : ADDRESS_KINDS.contract;
 }
 
 function plan(
@@ -229,19 +216,21 @@ export async function enrich(
     });
   }
 
-  const codeCalls = blocks.flatMap(([block, reads]) =>
-    [...reads.snapshots].map((address) => ({
-      method: 'eth_getCode',
-      params: [address, blockTag(block)],
-    })),
+  const [results, kinds] = await withRetryScope(options.signal, (scope) =>
+    Promise.all([
+      runMulticalls(rpc, jobs, CALLS_PER_MULTICALL, options.observe, scope),
+      readKinds(
+        rpc,
+        blocks.map(([block, reads]) => ({
+          block,
+          addresses: [...reads.snapshots],
+        })),
+        scope,
+      ),
+    ]),
   );
-  const [results, codes] = await Promise.all([
-    runMulticalls(rpc, jobs, CALLS_PER_MULTICALL, options.observe),
-    codeCalls.length > 0 ? rpc.batch(codeCalls) : Promise.resolve([]),
-  ]);
 
   const records: OutRecord[] = [];
-  let code = 0;
   let addresses = 0;
   let snapshots = 0;
   blocks.forEach(([block, reads], index) => {
@@ -283,12 +272,9 @@ export async function enrich(
     addresses += seen.size;
     // A failed code read writes no snapshot: an unknown kind at a newer
     // block would replace a known one.
+    let k = 0;
     for (const address of reads.snapshots) {
-      const answer = codes[code++];
-      if (!answer.ok && !(answer.error instanceof RpcRequestError)) {
-        throw answer.error;
-      }
-      const kind = answer.ok ? kindOf(answer.result) : null;
+      const kind = kinds[index][k++];
       if (kind === null) {
         fail('code');
         continue;

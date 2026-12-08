@@ -1,5 +1,10 @@
 import { RpcRequestError } from '../rpc/rpc.errors';
-import { type RpcService } from '../rpc/rpc.service';
+import { batchWithRetries } from '../rpc/retry';
+import {
+  type RpcCall,
+  type RpcResult,
+  type RpcService,
+} from '../rpc/rpc.service';
 import {
   decodeAggregate3,
   encodeAggregate3,
@@ -21,6 +26,11 @@ interface Chunk {
 
 const FAILED: SubResult = { success: false, data: Buffer.alloc(0) };
 
+// eth_calls in one pool batch. A provider refuses or drops a batch of heavy
+// calls: on 2026-12-06, with 300 sub-calls a call, publicnode answered HTTP
+// 503 to 10 calls and stakely took over 5 s for 5; 2 took under 0.4 s on both.
+export const MULTICALLS_PER_BATCH = 2;
+
 export const blockTag = (block: number) => `0x${block.toString(16)}`;
 
 function chunked(jobs: MulticallJob[], perCall: number): Chunk[] {
@@ -38,17 +48,20 @@ function chunked(jobs: MulticallJob[], perCall: number): Chunk[] {
 }
 
 // Runs every job's calls through Multicall3 at the job's block, at most
-// `perCall` calls an eth_call, all eth_calls in one pool batch. A token that
-// burns its gas starves the sub-calls after it, or the whole eth_call, so
-// every sub-call that failed among others is sent once more alone; only a
-// call that fails alone counts as failed. A node without the block or its
-// state answers with a provider error (src/rpc/rpc.errors.ts), which throws,
-// as does an answer Multicall3 cannot have given.
+// `perCall` calls an eth_call and MULTICALLS_PER_BATCH eth_calls a pool batch,
+// the batches at once. A token that burns its gas starves the sub-calls after
+// it, or the whole eth_call, so every sub-call that failed among others is
+// sent once more alone; only a call that fails alone counts as failed. An
+// eth_call no provider served is sent again after the waits of
+// batchWithRetries, then throws, as does an answer Multicall3 cannot have
+// given. A node without the block or its state answers with a provider error
+// (src/rpc/rpc.errors.ts).
 export async function runMulticalls(
   rpc: RpcService,
   jobs: MulticallJob[],
   perCall: number,
   observe: (calls: number) => void,
+  signal: AbortSignal,
 ): Promise<SubResult[][]> {
   const results = jobs.map((job) =>
     new Array<SubResult>(job.calls.length).fill(FAILED),
@@ -56,15 +69,20 @@ export async function runMulticalls(
   let chunks = chunked(jobs, perCall);
 
   while (chunks.length > 0) {
-    const answers = await rpc.batch(
-      chunks.map((chunk) => ({
-        method: 'eth_call',
-        params: [
-          { to: MULTICALL3, data: encodeAggregate3(chunk.calls) },
-          blockTag(jobs[chunk.job].block),
-        ],
-      })),
-    );
+    const calls: RpcCall[] = chunks.map((chunk) => ({
+      method: 'eth_call',
+      params: [
+        { to: MULTICALL3, data: encodeAggregate3(chunk.calls) },
+        blockTag(jobs[chunk.job].block),
+      ],
+    }));
+    const batches: Promise<RpcResult<unknown>[]>[] = [];
+    for (let i = 0; i < calls.length; i += MULTICALLS_PER_BATCH) {
+      batches.push(
+        batchWithRetries(rpc, calls.slice(i, i + MULTICALLS_PER_BATCH), signal),
+      );
+    }
+    const answers = (await Promise.all(batches)).flat();
     const alone: Chunk[] = [];
     const again = (chunk: Chunk, offset: number) => {
       if (chunk.calls.length > 1) {

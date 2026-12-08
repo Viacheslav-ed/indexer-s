@@ -7,7 +7,8 @@ import {
 import { ChainDataError } from '../live/chain-data';
 import { RpcRequestError, RpcUnavailableError } from '../rpc/rpc.errors';
 import { type RpcCall, type RpcService } from '../rpc/rpc.service';
-import { BATCH_BLOCKS, FETCH_BLOCKS, RETRY_WAITS_MS, scanRange } from './scan';
+import { RETRY_WAITS_MS } from '../rpc/retry';
+import { BATCH_BLOCKS, FETCH_BLOCKS, scanRange } from './scan';
 
 jest.mock('node:timers/promises', () =>
   jest.requireActual<object>('../../test/fixtures/timers'),

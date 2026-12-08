@@ -4,9 +4,11 @@ import {
   type RpcResult,
   type RpcService,
 } from '../../src/rpc/rpc.service';
+import { runInitcode } from './evm';
 
 // A chain's state for the enricher's reads, answered the way a node runs
-// Multicall3: native and token balances per block, token metadata, code.
+// Multicall3 and initcode: native and token balances per block, token
+// metadata, code.
 // Written apart from src/enricher/abi.ts, so a mistake there shows here.
 
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
@@ -99,10 +101,12 @@ export class FakeState {
   readonly multicalls: { block: number; calls: number; failed: boolean }[] = [];
   // Batches whose every call no provider answers.
   failBatches = 0;
+  // Batches that throw, which the enricher does not send again.
+  throwBatches = 0;
   // A request error every eth_call answers with, as a node without the
   // state does.
   callError: string | null = null;
-  // Every eth_call answers with data that is no aggregate3 result.
+  // Every Multicall3 eth_call answers with data that is no aggregate3 result.
   garble = false;
 
   readonly rpc = {
@@ -187,6 +191,12 @@ export class FakeState {
 
   private batch(calls: RpcCall[]): Promise<RpcResult<unknown>[]> {
     this.calls.push(calls);
+    if (this.throwBatches > 0) {
+      this.throwBatches -= 1;
+      return Promise.reject(
+        new RpcUnavailableError('every provider failed', []),
+      );
+    }
     if (this.failBatches > 0) {
       this.failBatches -= 1;
       return Promise.resolve(
@@ -199,22 +209,25 @@ export class FakeState {
     return Promise.resolve(
       calls.map((call): RpcResult<unknown> => {
         const block = Number(call.params[1]);
-        if (call.method === 'eth_getCode') {
-          const address = call.params[0] as string;
-          return { ok: true, result: this.code[address] ?? '0x' };
-        }
         if (call.method !== 'eth_call') {
           throw new Error(`unexpected ${call.method}`);
         }
-        const { to, data } = call.params[0] as { to: string; data: string };
-        if (to !== MULTICALL3) {
-          throw new Error(`eth_call to ${to}`);
-        }
+        const { to, data } = call.params[0] as { to?: string; data: string };
         if (this.callError !== null) {
           return {
             ok: false,
             error: new RpcRequestError(-32000, this.callError),
           };
+        }
+        if (to === undefined) {
+          const code = (hex: string) => Buffer.from(hex.slice(2), 'hex');
+          const result = runInitcode(code(data), (address) =>
+            code(this.code[address] ?? '0x'),
+          );
+          return { ok: true, result: `0x${result.toString('hex')}` };
+        }
+        if (to !== MULTICALL3) {
+          throw new Error(`eth_call to ${to}`);
         }
         if (this.garble) {
           return { ok: true, result: '0x00' };

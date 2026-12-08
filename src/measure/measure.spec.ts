@@ -5,10 +5,10 @@ import {
   type RpcBlock,
 } from '../../test/fixtures/chain';
 import { RANGE_BLOCKS } from '../backfill/backfill-store';
-import { RETRY_WAITS_MS } from '../backfill/scan';
 import { WINDOW } from '../live/live-store';
 import { FETCH_AHEAD } from '../live/live.service';
 import { RpcUnavailableError } from '../rpc/rpc.errors';
+import { RETRY_WAITS_MS } from '../rpc/retry';
 import { type RpcCall, type RpcService } from '../rpc/rpc.service';
 import { type MergedBatch } from '../writer/write-records';
 import { measure, parseOptions, UsageError } from './measure';
